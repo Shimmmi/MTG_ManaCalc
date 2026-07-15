@@ -1,0 +1,17 @@
+services:
+  bot:
+    build: .
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+    ports:
+      - "${WEBHOOK_PORT:-8080}:8080"
+    restart: unless-stopped
+
+  # Optional: enable for prod queue/cache
+  # redis:
+  #   image: redis:7-alpine
+  #   ports:
+  #     - "6379:6379"
+  #   restart: unless-stopped

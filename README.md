@@ -1,0 +1,63 @@
+# ManaCalc
+
+Telegram bot for Magic: The Gathering mana base analysis (Standard format).
+
+## Features
+
+- Decklist ingest (text, Arena/MTGO, txt/docx/pdf/rtf)
+- Card resolution via Scryfall
+- Mana curve, pip analysis, color percentages
+- Standard-legal lands & utility lands catalog
+- Monte Carlo land-drop / castability simulation (Frank Karsten methodology)
+- Optional AI sideboard tips (feature-flagged)
+
+## Quick start
+
+```bash
+cp .env.example .env
+# Set BOT_TOKEN from @BotFather
+
+python -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+
+mkdir -p data
+python -m app.main
+```
+
+Or with Docker:
+
+```bash
+cp .env.example .env
+# edit BOT_TOKEN
+docker compose up --build
+```
+
+## Commands
+
+| Command | Description |
+|---------|-------------|
+| `/start` | Welcome & help |
+| `/analyze` | Upload or paste a decklist |
+| `/simulate` | Run mana simulation on last analyzed deck |
+| `/lands` | Suggest Standard lands for your colors |
+| `/privacy` | Privacy & Fan Content Policy |
+| `/delete_my_data` | Delete stored user data |
+| `/help` | Help |
+
+## Environment
+
+See [`.env.example`](.env.example). Never commit `.env`.
+
+### Telegram egress (this VPS)
+
+`api.telegram.org` is often unreachable from the host. Set one of:
+
+- `TELEGRAM_API_BASE_URL` — Cloudflare Worker that forwards to Bot API (same pattern as waifu-bot)
+- `TELEGRAM_BOT_PROXY` — `socks5://…` or `http://…`
+
+Do not set both; base URL wins.
+
+## License / compliance
+
+Card data via [Scryfall](https://scryfall.com). Subject to Wizards of the Coast Fan Content Policy and Scryfall API terms. Not affiliated with Wizards or Scryfall.
