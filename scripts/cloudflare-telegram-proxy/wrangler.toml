@@ -1,0 +1,5 @@
+# ManaCalc Telegram Bot API proxy (dashboard-style: ALLOWED_TOKENS, no URL secret prefix).
+# Deploy: ./deploy.sh
+name = "manacalc-telegram-api"
+main = "worker.js"
+compatibility_date = "2025-01-01"

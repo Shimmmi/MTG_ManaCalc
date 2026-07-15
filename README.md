@@ -53,7 +53,8 @@ See [`.env.example`](.env.example). Never commit `.env`.
 
 `api.telegram.org` is often unreachable from the host. Set one of:
 
-- `TELEGRAM_API_BASE_URL` — Cloudflare Worker that forwards to Bot API (same pattern as waifu-bot)
+- `TELEGRAM_API_BASE_URL` — Cloudflare Worker that forwards to Bot API  
+  (see [`scripts/cloudflare-telegram-proxy/README.md`](scripts/cloudflare-telegram-proxy/README.md))
 - `TELEGRAM_BOT_PROXY` — `socks5://…` or `http://…`
 
 Do not set both; base URL wins.
