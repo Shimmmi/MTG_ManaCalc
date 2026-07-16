@@ -77,7 +77,14 @@ class Settings(BaseSettings):
     card_analysis_concurrency: int = Field(default=1, alias="CARD_ANALYSIS_CONCURRENCY")
     card_analysis_max_per_job: int = Field(default=400, alias="CARD_ANALYSIS_MAX_PER_JOB")
 
-    # Meta (Spicerack)
+    # Meta — magic.gg (Spicerack shut down May 2026; SPICERACK_* ignored)
+    magicgg_base_url: str = Field(
+        default="https://magic.gg",
+        alias="MAGICGG_BASE_URL",
+    )
+    meta_magicgg_ranked_weeks: int = Field(default=4, alias="META_MAGICGG_RANKED_WEEKS")
+    meta_magicgg_paper_pages: int = Field(default=3, alias="META_MAGICGG_PAPER_PAGES")
+    # Deprecated
     spicerack_base_url: str = Field(
         default="https://api.spicerack.gg",
         alias="SPICERACK_BASE_URL",

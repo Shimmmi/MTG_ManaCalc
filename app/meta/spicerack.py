@@ -1,12 +1,71 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
 from app.logging_setup import get_logger
 
 log = get_logger(__name__)
+
+
+def format_http_error(exc: BaseException, *, host_hint: str = "") -> str:
+    """Human-readable HTTP client errors (ConnectTimeout often has empty str)."""
+    name = type(exc).__name__
+    host = host_hint
+    if not host:
+        req = getattr(exc, "request", None)
+        url = getattr(req, "url", None) if req is not None else None
+        if url is not None:
+            host = getattr(url, "host", None) or str(url)
+    msg = str(exc).strip()
+    if isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError)):
+        where = host or "remote host"
+        return (
+            f"{name} to {where} "
+            "(VPS egress blocked? set MAGICGG_BASE_URL to CF Worker proxy)"
+        )
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code if exc.response is not None else "?"
+        where = host or "remote host"
+        detail = ""
+        try:
+            detail = (exc.response.text or "")[:400]
+        except Exception:  # noqa: BLE001
+            pass
+        detail_l = detail.lower()
+        origin_down = code in (502, 522, 523, 524) and (
+            "upstream-timeout" in detail_l
+            or "failed to reach api.spicerack.gg" in detail_l
+            or "failed to reach magic.gg" in detail_l
+            or "could not reach api.spicerack.gg" in detail_l
+        )
+        if origin_down:
+            host_l = (where or "").lower()
+            if "magic" in host_l:
+                return (
+                    "magic.gg недоступен через CF Worker. "
+                    "Проверьте MAGICGG_BASE_URL / status-check.sh. "
+                    "/adjust работает на staple priors."
+                )
+            return (
+                "Upstream API недоступен (даже через CF Worker). "
+                "Worker в порядке; повторите /sync_meta позже. "
+                "/adjust работает на staple priors."
+            )
+        if code in (522, 523, 524):
+            return (
+                f"HTTP {code} from {where} "
+                "(Cloudflare could not reach api.spicerack.gg — origin down or blocked)"
+            )
+        return f"HTTP {code} from {where}" + (f": {detail[:200]}" if detail else "")
+    if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.TimeoutException)):
+        where = f" to {host}" if host else ""
+        return f"{name}{where}" + (f": {msg}" if msg else "")
+    if msg:
+        return f"{name}: {msg}"
+    return f"{name}: {exc!r}"
 
 
 async def fetch_standard_decklists(
@@ -27,10 +86,15 @@ async def fetch_standard_decklists(
     if api_key:
         headers["X-API-Key"] = api_key
 
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-        resp = await client.get(url, params=params, headers=headers)
-        resp.raise_for_status()
-        data = resp.json()
+    http_timeout = httpx.Timeout(timeout, connect=15.0)
+    host = urlparse(base_url).hostname or "api.spicerack.gg"
+    try:
+        async with httpx.AsyncClient(timeout=http_timeout, follow_redirects=True) as client:
+            resp = await client.get(url, params=params, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(format_http_error(exc, host_hint=host)) from exc
 
     if isinstance(data, list):
         return data

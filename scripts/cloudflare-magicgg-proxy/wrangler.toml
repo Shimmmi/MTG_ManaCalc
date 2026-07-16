@@ -1,0 +1,4 @@
+# ManaCalc magic.gg proxy.
+name = "manacalc-magicgg"
+main = "worker.js"
+compatibility_date = "2025-01-01"

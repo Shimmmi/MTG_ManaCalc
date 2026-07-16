@@ -12,7 +12,7 @@ from app.db.models import MetaLandStat, MetaSnapshot, MetaSyncLock
 from app.ingest import parse_decklist_text
 from app.logging_setup import get_logger
 from app.meta.priors import load_staple_priors, prior_weight
-from app.meta.spicerack import extract_decklist_texts, fetch_standard_decklists
+from app.meta.magicgg import fetch_standard_meta_decklists
 from app.scryfall import normalize_name
 
 log = get_logger(__name__)
@@ -103,13 +103,13 @@ async def sync_meta(
     *,
     locked_by: str = "manual",
 ) -> MetaSnapshot:
-    """Fetch Spicerack Standard lists and rebuild land stats. Fail-soft on errors."""
+    """Fetch magic.gg Standard lists and rebuild land stats. Fail-soft on errors."""
     if not await try_acquire_lock(session, locked_by):
         raise RuntimeError("Meta sync already running")
 
     running = MetaSnapshot(
         format_name="standard",
-        source="spicerack",
+        source="magicgg",
         num_decks=0,
         lookback_days=settings.meta_lookback_days,
         status="running",
@@ -119,12 +119,7 @@ async def sync_meta(
     await session.refresh(running)
 
     try:
-        tournaments = await fetch_standard_decklists(
-            base_url=settings.spicerack_base_url,
-            api_key=settings.spicerack_api_key,
-            lookback_days=settings.meta_lookback_days,
-        )
-        texts = extract_decklist_texts(tournaments)
+        texts = await fetch_standard_meta_decklists(settings)
         # Aggregate: color_key -> land_name -> (decks_present, copies)
         decks_by_key: Counter[str] = Counter()
         present: dict[str, Counter[str]] = defaultdict(Counter)
@@ -188,14 +183,27 @@ async def sync_meta(
         running.status = "ok"
         running.error = None
         await session.commit()
-        log.info("meta_sync_ok", decks=global_decks, snapshot_id=running.id)
+        log.info(
+            "meta_sync_ok",
+            decks=global_decks,
+            snapshot_id=running.id,
+            source="magicgg",
+        )
         return running
     except Exception as exc:  # noqa: BLE001
-        log.exception("meta_sync_failed", error=str(exc))
+        from app.meta.spicerack import format_http_error
+
+        if isinstance(exc, RuntimeError) and str(exc).strip():
+            err_text = str(exc).strip()
+        else:
+            err_text = format_http_error(
+                exc, host_hint=settings.magicgg_base_url or "magic.gg"
+            )
+        log.exception("meta_sync_failed", error=err_text)
         running.status = "failed"
-        running.error = str(exc)[:500]
+        running.error = err_text[:500]
         await session.commit()
-        raise
+        raise RuntimeError(err_text) from exc
     finally:
         await release_lock(session)
 

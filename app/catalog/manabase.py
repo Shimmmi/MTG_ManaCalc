@@ -445,7 +445,7 @@ def rewrite_manabase(
     plan.picks = [(name, qty) for name, qty in picks.items() if qty > 0]
     plan.picks.sort(key=lambda t: (-t[1], t[0]))
     plan.notes.append(
-        "Paper meta sample (Spicerack) + curated priors. Не Arena ladder."
+        "Meta sample (magic.gg Standard) + curated priors. Arena ranked + paper tops."
     )
     return plan
 
@@ -606,7 +606,7 @@ def surgical_adjust(
 
     notes.append(
         "Хирургическая корректировка (не полная замена). "
-        "Meta — paper sample (Spicerack), не Arena ladder."
+        "Meta — magic.gg Standard sample (ranked + paper tops)."
     )
 
     keep_list = [(n, q) for n, q in keeps.items() if q > 0]

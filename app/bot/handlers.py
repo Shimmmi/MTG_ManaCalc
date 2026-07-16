@@ -67,7 +67,7 @@ HELP_TEXT = """\
 <b>Важно</b>
 • После /analyze AI не предлагается (ротация)
 • Card intel + /byd опираются на каталог legal:standard
-• Meta — Spicerack paper, не Arena ladder
+• Meta — magic.gg Standard ranked (+ paper tops); Spicerack shut down
 """
 
 PRIVACY_TEXT = """\
@@ -75,7 +75,7 @@ PRIVACY_TEXT = """\
 Храним Telegram user id, последнюю колоду и card intelligence (анализы карт).
 Удалить колоду/профиль: /delete_my_data
 
-Карты — Scryfall. Meta — Spicerack.
+Карты — Scryfall. Meta — magic.gg.
 Не связаны с Wizards of the Coast.
 """
 
@@ -830,7 +830,7 @@ async def cmd_sync_meta(message: Message, **data: Any) -> None:
         return
     from app.meta import sync_meta
 
-    await message.answer("Syncing Standard meta from Spicerack…")
+    await message.answer("Syncing Standard meta from magic.gg…")
     session_factory = _session_factory(data)
     try:
         async with session_factory() as session:
@@ -839,10 +839,18 @@ async def cmd_sync_meta(message: Message, **data: Any) -> None:
             )
         await message.answer(
             f"Meta sync {snap.status}: {snap.num_decks} decks "
-            f"(lookback {snap.lookback_days}d)."
+            f"(source {snap.source}, lookback {snap.lookback_days}d)."
         )
     except Exception as exc:  # noqa: BLE001
-        await message.answer(f"Meta sync failed: {exc}")
+        from app.meta.spicerack import format_http_error
+
+        if isinstance(exc, RuntimeError) and str(exc).strip():
+            err_text = str(exc).strip()
+        else:
+            err_text = format_http_error(
+                exc, host_hint=settings.magicgg_base_url or "magic.gg"
+            )
+        await message.answer(f"Meta sync failed: {err_text}")
 
 
 @router.message(Command("analyze_set"))

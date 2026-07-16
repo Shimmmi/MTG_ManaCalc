@@ -9,7 +9,7 @@ Telegram bot for Magic: The Gathering mana base analysis (Standard format).
 - Mana curve, pip analysis, mana-source density
 - Surgical mana-base adjust (`/adjust`) + optional full rewrite
 - Card intelligence DB (high-reasoning per set) + `/byd` deck builder
-- Meta land rates via Spicerack (paper Standard) + curated staple priors
+- Meta land rates via magic.gg Standard decklists + curated staple priors
 - Monte Carlo land-drop / castability simulation
 - MTG Arena export (`/export`)
 - Optional RouterAI narration (whitelist-validated; not after raw upload)
@@ -71,4 +71,4 @@ Do not set both; base URL wins.
 
 ## License / compliance
 
-Card data via [Scryfall](https://scryfall.com). Metagame land rates via [Spicerack](https://spicerack.gg) public decklists (paper Standard). Subject to Wizards of the Coast Fan Content Policy and Scryfall API terms. Not affiliated with Wizards, Scryfall, or Spicerack.
+Card data via [Scryfall](https://scryfall.com). Metagame land rates via [magic.gg](https://magic.gg/decklists) Standard decklists (Spicerack shut down May 2026). Subject to Wizards of the Coast Fan Content Policy and Scryfall API terms. Not affiliated with Wizards or Scryfall.

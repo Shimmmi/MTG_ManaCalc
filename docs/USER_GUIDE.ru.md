@@ -42,14 +42,14 @@ Telegram-бот: [**@Mtg_manacalc_bot**](https://t.me/Mtg_manacalc_bot)
 |---------|------------|
 | `/sync_lands` | Каталог земель Standard (Scryfall) → `/adjust` |
 | `/sync_cards` | Каталог всех `legal:standard` карт → `/analyze_set`, `/byd` |
-| `/sync_meta` | Meta-ставки земель (Spicerack paper) |
+| `/sync_meta` | Meta-ставки земель (magic.gg Standard ranked + paper tops) |
 | `/analyze_set` | High-reasoning анализ карт **по сету** (бюджет) |
 
 ### Порядок sync (свежая БД / после ротации)
 
 1. `/sync_lands` — земли для whitelist `/adjust` (десятки секунд → `Done. N lands…`).
 2. `/sync_cards` — полный каталог (1–3+ мин → `Standard catalog: N cards…`). **Обязателен** перед `/analyze_set` / `/analyze_card` / `/byd`.
-3. `/sync_meta` — meta из Spicerack (при timeout повторить позже; на пикер сетов не влияет).
+3. `/sync_meta` — meta с **magic.gg** (Traditional Standard Ranked + недавние Standard Top-листы). Spicerack выключен (май 2026). С VPS нужен CF Worker: `MAGICGG_BASE_URL` (см. `scripts/cloudflare-magicgg-proxy/`). Проверка: `./scripts/cloudflare-magicgg-proxy/status-check.sh`. `/adjust` без meta опирается на staple priors.
 
 Затем: `/analyze_set` → кнопки set codes → reasoning-модель → job в БД.
 
@@ -72,6 +72,8 @@ ROUTERAI_REASONING_MODELS=openai/o3,openai/gpt-4o,deepseek/deepseek-r1
 | `/byd` / `/analyze_card` — нет карты в catalog | `/sync_cards` |
 | `/adjust` — мало легальных земель | `/sync_lands` |
 | Meta / land rates устарели | `/sync_meta` |
+| `/sync_meta` → ConnectTimeout / пустой magic.gg | `MAGICGG_BASE_URL` = CF Worker (`scripts/cloudflare-magicgg-proxy`) |
+| Spicerack 502 / upstream-timeout | Ожидаемо: Spicerack shut down — используйте magic.gg |
 | `Admin only.` | id в `ADMIN_IDS`, перезапуск бота |
 | В пикере одна модель / не та модель | `ROUTERAI_REASONING_MODELS` в `.env` + рестарт |
 

@@ -1,0 +1,5 @@
+# ManaCalc Spicerack API proxy.
+# Deploy: ./deploy.sh
+name = "manacalc-spicerack"
+main = "worker.js"
+compatibility_date = "2025-01-01"
