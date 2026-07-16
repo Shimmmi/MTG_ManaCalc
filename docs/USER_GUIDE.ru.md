@@ -40,10 +40,26 @@ Telegram-бот: [**@Mtg_manacalc_bot**](https://t.me/Mtg_manacalc_bot)
 
 | Команда | Что делает |
 |---------|------------|
-| `/sync_cards` | Каталог всех `legal:standard` карт (Scryfall) |
-| `/sync_lands` | Каталог земель |
-| `/sync_meta` | Meta-ставки земель (Spicerack) |
+| `/sync_lands` | Каталог земель Standard (Scryfall) → `/adjust` |
+| `/sync_cards` | Каталог всех `legal:standard` карт → `/analyze_set`, `/byd` |
+| `/sync_meta` | Meta-ставки земель (Spicerack paper) |
 | `/analyze_set` | High-reasoning анализ карт **по сету** (бюджет) |
+
+### Порядок sync (свежая БД / после ротации)
+
+1. `/sync_lands` — земли для whitelist `/adjust` (десятки секунд → `Done. N lands…`).
+2. `/sync_cards` — полный каталог (1–3+ мин → `Standard catalog: N cards…`). **Обязателен** перед `/analyze_set` / `/analyze_card` / `/byd`.
+3. `/sync_meta` — meta из Spicerack (при timeout повторить позже; на пикер сетов не влияет).
+
+Затем: `/analyze_set` → кнопки set codes → reasoning-модель → job в БД.
+
+| Симптом | Команда |
+|---------|---------|
+| `/analyze_set` без сетов / «Каталог пуст» | `/sync_cards` |
+| `/byd` / `/analyze_card` — нет карты в catalog | `/sync_cards` |
+| `/adjust` — мало легальных земель | `/sync_lands` |
+| Meta / land rates устарели | `/sync_meta` |
+| `Admin only.` | id в `ADMIN_IDS`, перезапуск бота |
 
 ---
 

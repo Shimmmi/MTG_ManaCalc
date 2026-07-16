@@ -74,6 +74,19 @@ def main_menu() -> ReplyKeyboardMarkup:
     )
 
 
+def sync_cards_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Синхронизировать каталог",
+                    callback_data="sync:cards",
+                )
+            ]
+        ]
+    )
+
+
 def set_picker_keyboard(set_codes: list[str]) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     row: list[InlineKeyboardButton] = []

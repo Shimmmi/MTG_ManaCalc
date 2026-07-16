@@ -24,6 +24,7 @@ from app.bot.keyboards import (
     reasoning_model_keyboard,
     set_picker_keyboard,
     simulate_keyboard,
+    sync_cards_keyboard,
 )
 from app.bot.states import AnalyzeStates, BydStates, AnalyzeCardStates
 from app.catalog import LandCatalogService
@@ -60,7 +61,8 @@ HELP_TEXT = """\
 /help · /privacy · /delete_my_data
 
 <b>Админ</b>
-/sync_cards · /sync_lands · /sync_meta · /analyze_set
+Порядок sync: /sync_lands → /sync_cards → /sync_meta
+/analyze_set — нужен /sync_cards (иначе каталог пуст)
 
 <b>Важно</b>
 • После /analyze AI не предлагается (ротация)
@@ -775,12 +777,16 @@ async def cmd_sync_cards(message: Message, **data: Any) -> None:
     if not message.from_user or message.from_user.id not in settings.admin_ids:
         await message.answer("Admin only.")
         return
+    await message.answer("Syncing legal:standard cards from Scryfall (может занять минуту)…")
+    await _run_sync_cards(message, data)
+
+
+async def _run_sync_cards(message: Message, data: dict[str, Any]) -> None:
     from app.catalog.standard_cards import StandardCatalogService
     from app.intelligence import mark_stale_outside_catalog
 
     session_factory = _session_factory(data)
     scryfall = _scryfall(data)
-    await message.answer("Syncing legal:standard cards from Scryfall (может занять минуту)…")
     async with session_factory() as session:
         svc = StandardCatalogService(session, scryfall)
         try:
@@ -793,6 +799,27 @@ async def cmd_sync_cards(message: Message, **data: Any) -> None:
         f"Standard catalog: <b>{snap.card_count}</b> cards "
         f"(snapshot #{snap.id}). Stale intel marked: {stale}."
     )
+
+
+@router.callback_query(F.data == "sync:cards")
+async def on_sync_cards_button(callback: CallbackQuery, **data: Any) -> None:
+    settings = _settings(data)
+    if not callback.from_user or callback.from_user.id not in settings.admin_ids:
+        try:
+            await callback.answer("Admin only.", show_alert=True)
+        except TelegramBadRequest:
+            pass
+        return
+    try:
+        await callback.answer()
+    except TelegramBadRequest:
+        pass
+    if not callback.message:
+        return
+    await callback.message.answer(
+        "Syncing legal:standard cards from Scryfall (может занять минуту)…"
+    )
+    await _run_sync_cards(callback.message, data)
 
 
 @router.message(Command("sync_meta"))
@@ -826,34 +853,51 @@ async def cmd_analyze_set(message: Message, state: FSMContext, **data: Any) -> N
         return
     from app.catalog.standard_cards import StandardCatalogService
 
-    session_factory = _session_factory(data)
-    scryfall = _scryfall(data)
-    async with session_factory() as session:
-        svc = StandardCatalogService(session, scryfall)
-        if await svc.count() == 0:
-            await message.answer("Каталог пуст — сначала /sync_cards.")
+    try:
+        session_factory = _session_factory(data)
+        scryfall = _scryfall(data)
+        async with session_factory() as session:
+            svc = StandardCatalogService(session, scryfall)
+            if await svc.count() == 0:
+                await message.answer(
+                    "Каталог Standard пуст.\n"
+                    "Сначала синхронизируйте карты (/sync_cards), "
+                    "затем снова /analyze_set.",
+                    reply_markup=sync_cards_keyboard(),
+                )
+                return
+            codes = await svc.set_codes()
+        if not codes:
+            await message.answer(
+                "Нет set codes в каталоге.\n"
+                "Запустите /sync_cards и повторите /analyze_set.",
+                reply_markup=sync_cards_keyboard(),
+            )
             return
-        codes = await svc.set_codes()
-    if not codes:
-        await message.answer("Нет set codes в каталоге. /sync_cards.")
-        return
-    models = settings.routerai_reasoning_models or [settings.routerai_reasoning_model]
-    await state.update_data(aset_models=models)
-    await message.answer(
-        "Выберите сет для high-reasoning анализа карт:",
-        reply_markup=set_picker_keyboard(codes),
-    )
+        models = settings.routerai_reasoning_models or [settings.routerai_reasoning_model]
+        await state.update_data(aset_models=models)
+        await message.answer(
+            "Выберите сет для high-reasoning анализа карт:",
+            reply_markup=set_picker_keyboard(codes),
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.exception("analyze_set_failed")
+        await message.answer(f"Ошибка /analyze_set: {exc}")
 
 
 @router.callback_query(F.data.startswith("aset:"))
 async def on_analyze_set_pick(callback: CallbackQuery, state: FSMContext, **data: Any) -> None:
+    settings = _settings(data)
+    if not callback.from_user or callback.from_user.id not in settings.admin_ids:
+        try:
+            await callback.answer("Admin only.", show_alert=True)
+        except TelegramBadRequest:
+            pass
+        return
     try:
         await callback.answer()
     except TelegramBadRequest:
         pass
-    settings = _settings(data)
-    if not callback.from_user or callback.from_user.id not in settings.admin_ids:
-        return
     set_code = (callback.data or "").split(":", 1)[-1].upper()
     await state.update_data(aset_code=set_code)
     models = (await state.get_data()).get("aset_models") or [
@@ -868,13 +912,17 @@ async def on_analyze_set_pick(callback: CallbackQuery, state: FSMContext, **data
 
 @router.callback_query(F.data.startswith("rmodel:"))
 async def on_reasoning_model(callback: CallbackQuery, state: FSMContext, **data: Any) -> None:
+    settings = _settings(data)
+    if not callback.from_user or callback.from_user.id not in settings.admin_ids:
+        try:
+            await callback.answer("Admin only.", show_alert=True)
+        except TelegramBadRequest:
+            pass
+        return
     try:
         await callback.answer()
     except TelegramBadRequest:
         pass
-    settings = _settings(data)
-    if not callback.from_user or callback.from_user.id not in settings.admin_ids:
-        return
     if not callback.message:
         return
     fsm = await state.get_data()
