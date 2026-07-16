@@ -6,16 +6,12 @@ from typing import Any
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.analysis.etb import classify_etb, enters_tapped_for_scoring
 from app.db.models import LandCatalogEntry
 from app.logging_setup import get_logger
 from app.scryfall import ScryfallClient, card_from_scryfall
 
 log = get_logger(__name__)
-
-ETB_TAPPED_RE = re.compile(
-    r"enters? the battlefield tapped|enters? tapped",
-    re.IGNORECASE,
-)
 
 
 def classify_land(data: dict[str, Any]) -> dict[str, Any]:
@@ -41,7 +37,11 @@ def classify_land(data: dict[str, Any]) -> dict[str, Any]:
                 if c not in produces:
                     produces.append(c)
 
-    enters_tapped = bool(ETB_TAPPED_RE.search(oracle))
+    etb = classify_etb(oracle)
+    # Only unconditionally tapped lands; shocks/checks/unless count as untappable.
+    enters_tapped = enters_tapped_for_scoring(oracle)
+    if etb == "conditional":
+        tags.append("conditional_etb")
     # Pathways / bond lands often choose color and may ETB tapped optionally
     if "as long as you control two or more other lands" in text_l:
         tags.append("check")

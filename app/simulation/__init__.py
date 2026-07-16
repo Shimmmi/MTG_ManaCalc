@@ -55,13 +55,10 @@ def _is_land(card: Card) -> bool:
 
 
 def _enters_tapped(card: Card) -> bool:
-    text = (card.oracle_text or "").lower()
-    if "enters the battlefield tapped" in text or "enters tapped" in text:
-        # Optional tap (pathways): "you may"
-        if "you may" in text and "untapped" in text:
-            return False
-        return True
-    return False
+    """True only when the land unconditionally enters tapped."""
+    from app.analysis.etb import enters_tapped_always
+
+    return enters_tapped_always(card.oracle_text or "")
 
 
 def _produced(card: Card) -> list[str]:

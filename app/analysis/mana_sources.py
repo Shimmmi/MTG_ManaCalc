@@ -5,12 +5,9 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.analysis.etb import EtbMode, classify_etb
 from app.domain import Card, Deck
 
-ETB_TAPPED_RE = re.compile(
-    r"enters? the battlefield tapped|enters? tapped",
-    re.IGNORECASE,
-)
 PAIN_RE = re.compile(r"pay 2 life|you may pay 2 life|deals? \d+ damage to you", re.I)
 
 
@@ -20,6 +17,7 @@ class ManaSourceEntry:
     quantity: int
     produces: list[str]
     enters_tapped: bool
+    etb_mode: EtbMode
     is_land: bool
     is_basic: bool
     is_utility: bool
@@ -27,6 +25,7 @@ class ManaSourceEntry:
     is_rock: bool
     tags: list[str] = field(default_factory=list)
     pain: bool = False
+    oracle_snippet: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -34,6 +33,7 @@ class ManaSourceEntry:
             "quantity": self.quantity,
             "produces": self.produces,
             "enters_tapped": self.enters_tapped,
+            "etb_mode": self.etb_mode,
             "is_land": self.is_land,
             "is_basic": self.is_basic,
             "is_utility": self.is_utility,
@@ -41,6 +41,7 @@ class ManaSourceEntry:
             "is_rock": self.is_rock,
             "tags": self.tags,
             "pain": self.pain,
+            "oracle_snippet": self.oracle_snippet,
         }
 
 
@@ -114,10 +115,17 @@ def _produces(card: Card) -> list[str]:
     return [c for c in card.color_identity if c in "WUBRG"]
 
 
-def _enters_tapped(card: Card) -> bool:
+def _etb_mode(card: Card) -> EtbMode:
     if not card.is_land:
-        return False
-    return bool(ETB_TAPPED_RE.search(_oracle(card)))
+        return "never"
+    return classify_etb(_oracle(card))
+
+
+def _oracle_snippet(card: Card, *, max_len: int = 160) -> str:
+    text = " ".join(_oracle(card).split())
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 1] + "…"
 
 
 def _is_mdfc_land(card: Card) -> bool:
@@ -160,7 +168,9 @@ def _is_utility_land(card: Card, produces: list[str]) -> bool:
     return False
 
 
-def _classify_tags(card: Card, produces: list[str], utility: bool) -> list[str]:
+def _classify_tags(
+    card: Card, produces: list[str], utility: bool, etb: EtbMode
+) -> list[str]:
     tags: list[str] = []
     text = _oracle(card).lower()
     if card.is_basic_land:
@@ -173,6 +183,8 @@ def _classify_tags(card: Card, produces: list[str], utility: bool) -> list[str]:
         tags.append("pain_or_shock")
     if "as long as you control two or more other lands" in text:
         tags.append("check")
+    if etb == "conditional":
+        tags.append("conditional_etb")
     if utility:
         tags.append("utility")
     if _is_mdfc_land(card):
@@ -202,9 +214,11 @@ def analyze_mana_sources(deck: Deck) -> ManaSourceReport:
             continue
 
         produces = _produces(card)
-        tapped = _enters_tapped(card)
+        etb = _etb_mode(card)
+        # Only unconditionally tapped lands count as taplands / block untapped.
+        tapped = etb == "always"
         util = _is_utility_land(card, produces)
-        tags = _classify_tags(card, produces, util)
+        tags = _classify_tags(card, produces, util, etb)
         is_pain = bool(PAIN_RE.search(_oracle(card)))
 
         sources.append(
@@ -213,6 +227,7 @@ def analyze_mana_sources(deck: Deck) -> ManaSourceReport:
                 quantity=qty,
                 produces=produces,
                 enters_tapped=tapped,
+                etb_mode=etb,
                 is_land=card.is_land,
                 is_basic=card.is_basic_land,
                 is_utility=util,
@@ -220,6 +235,7 @@ def analyze_mana_sources(deck: Deck) -> ManaSourceReport:
                 is_rock=is_rock and not card.is_land,
                 tags=tags,
                 pain=is_pain,
+                oracle_snippet=_oracle_snippet(card) if card.is_land else "",
             )
         )
 
@@ -286,7 +302,8 @@ def analyze_mana_sources(deck: Deck) -> ManaSourceReport:
         )
     if land_count and tapland / land_count >= 0.45:
         notes.append(
-            f"High tapland share: {tapland}/{land_count} lands enter tapped."
+            f"High tapland share: {tapland}/{land_count} lands always enter tapped "
+            f"(conditional ETB lands are excluded)."
         )
 
     return ManaSourceReport(
@@ -333,8 +350,10 @@ def format_mana_sources_full(report: ManaSourceReport) -> str:
     for s in report.sources[:30]:
         prod = "".join(s.produces) or "?"
         flags: list[str] = []
-        if s.enters_tapped:
+        if s.etb_mode == "always":
             flags.append("tapped")
+        elif s.etb_mode == "conditional":
+            flags.append("cond-etb")
         if s.pain:
             flags.append("pain")
         if s.is_utility:

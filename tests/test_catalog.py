@@ -34,8 +34,10 @@ def test_classify_shock_dual_not_utility():
     }
     meta = classify_land(data)
     assert meta["is_utility"] is False
+    assert meta["enters_tapped"] is False
     assert "dual" in meta["tags"]
     assert "pain_or_shock" in meta["tags"]
+    assert "conditional_etb" in meta["tags"]
 
 
 def test_classify_fast_dual_not_utility():
@@ -52,7 +54,9 @@ def test_classify_fast_dual_not_utility():
     }
     meta = classify_land(data)
     assert meta["is_utility"] is False
+    assert meta["enters_tapped"] is False
     assert "dual" in meta["tags"]
+    assert "conditional_etb" in meta["tags"]
 
 
 def test_classify_manland():

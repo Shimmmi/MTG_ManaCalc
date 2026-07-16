@@ -1,13 +1,22 @@
+from app.analysis.etb import classify_etb
 from app.analysis.mana_sources import analyze_mana_sources
 from app.domain import Card, Deck, DeckEntry, FormatName, ManaCost
 
 
-def _land(name: str, produces: list[str], *, tapped: bool = False, utility_text: str = "") -> Card:
-    oracle = f"Add {{{produces[0]}}}." if produces else ""
-    if tapped:
-        oracle = "This land enters tapped.\n" + oracle
-    if utility_text:
-        oracle += "\n" + utility_text
+def _land(
+    name: str,
+    produces: list[str],
+    *,
+    oracle: str | None = None,
+    tapped: bool = False,
+    utility_text: str = "",
+) -> Card:
+    if oracle is None:
+        oracle = f"Add {{{produces[0]}}}." if produces else ""
+        if tapped:
+            oracle = "This land enters tapped.\n" + oracle
+        if utility_text:
+            oracle += "\n" + utility_text
     return Card(
         oracle_id=name,
         scryfall_id=name,
@@ -66,3 +75,91 @@ def test_curve_pressure_flags_thin_double_pip():
     )
     report = analyze_mana_sources(deck)
     assert any(p.color == "R" and p.note in ("thin", "critical") for p in report.curve_pressure)
+
+
+def test_classify_etb_modes():
+    assert classify_etb("This land enters tapped.\n{T}: Add {W} or {U}.") == "always"
+    assert (
+        classify_etb(
+            "This land enters tapped unless you control a basic land.\n"
+            "{T}: Add {W}."
+        )
+        == "conditional"
+    )
+    assert (
+        classify_etb(
+            "As Multiversal Passage enters, choose a basic land type. "
+            "You may pay 2 life. If you don't, it enters tapped.\n"
+            "{T}: Add one mana of the chosen type."
+        )
+        == "conditional"
+    )
+    assert classify_etb("{T}: Add {W}.\n{T}: Add {U}. Activate only if…") == "never"
+
+
+def test_conditional_lands_not_counted_as_taplands():
+    temple = _land(
+        "Abandoned Air Temple",
+        ["W"],
+        oracle=(
+            "This land enters tapped unless you control a basic land.\n"
+            "{T}: Add {W}."
+        ),
+    )
+    passage = _land(
+        "Multiversal Passage",
+        ["W", "U", "B", "R", "G"],
+        oracle=(
+            "As Multiversal Passage enters, choose a basic land type. "
+            "You may pay 2 life. If you don't, it enters tapped.\n"
+            "{T}: Add one mana of the chosen type."
+        ),
+    )
+    verge = _land(
+        "Floodfarm Verge",
+        ["W", "U"],
+        oracle=(
+            "{T}: Add {W}.\n"
+            "{T}: Add {U}. Activate only if you control a Plains or an Island."
+        ),
+    )
+    plain_tap = _land(
+        "Restless Anchorage",
+        ["W", "U"],
+        oracle=(
+            "Restless Anchorage enters tapped.\n"
+            "{T}: Add {W} or {U}."
+        ),
+    )
+    deck = Deck(
+        mainboard=[
+            DeckEntry(temple, 2),
+            DeckEntry(passage, 2),
+            DeckEntry(verge, 4),
+            DeckEntry(plain_tap, 2),
+            DeckEntry(_land("Island", ["U"]), 8),
+        ],
+        format_name=FormatName.STANDARD,
+    )
+    report = analyze_mana_sources(deck)
+    by_name = {s.name: s for s in report.sources}
+
+    assert by_name["Abandoned Air Temple"].etb_mode == "conditional"
+    assert by_name["Abandoned Air Temple"].enters_tapped is False
+    assert "conditional_etb" in by_name["Abandoned Air Temple"].tags
+
+    assert by_name["Multiversal Passage"].etb_mode == "conditional"
+    assert by_name["Multiversal Passage"].enters_tapped is False
+    assert by_name["Multiversal Passage"].pain is True
+
+    assert by_name["Floodfarm Verge"].etb_mode == "never"
+    assert by_name["Floodfarm Verge"].enters_tapped is False
+
+    assert by_name["Restless Anchorage"].etb_mode == "always"
+    assert by_name["Restless Anchorage"].enters_tapped is True
+
+    # Only the unconditional tapland copies count
+    assert report.tapland_count == 2
+    payload = by_name["Abandoned Air Temple"].to_dict()
+    assert payload["etb_mode"] == "conditional"
+    assert "unless" in payload["oracle_snippet"].lower()
