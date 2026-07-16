@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any
 
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.catalog.standard_sets import (
+    filter_premiere_set_codes,
+    index_sets_by_code,
+    is_premiere_set_type,
+    pick_premiere_printing,
+)
 from app.db.models import FormatSnapshot, StandardCardCatalog
 from app.logging_setup import get_logger
 from app.scryfall import ScryfallClient, normalize_name
@@ -20,6 +27,7 @@ class StandardCatalogService:
     async def sync_standard_cards(self) -> FormatSnapshot:
         log.info("standard_catalog_sync_start")
         cards = await self.scryfall.search("legal:standard", unique="cards")
+        sets_by_code = index_sets_by_code(await self.scryfall.get_sets())
         snap = FormatSnapshot(
             format_name="standard",
             card_count=0,
@@ -32,6 +40,7 @@ class StandardCatalogService:
         await self.session.execute(delete(StandardCardCatalog))
 
         count = 0
+        resolved = 0
         for data in cards:
             name = data.get("name") or ""
             type_line = data.get("type_line") or ""
@@ -47,10 +56,17 @@ class StandardCatalogService:
             mana_cost = data.get("mana_cost")
             if not mana_cost and data.get("card_faces"):
                 mana_cost = data["card_faces"][0].get("mana_cost")
+
+            set_code, scryfall_id, _set_type = await self._premiere_set_fields(
+                data, sets_by_code
+            )
+            if (data.get("set") or "").upper() != (set_code or ""):
+                resolved += 1
+
             entry = StandardCardCatalog(
                 snapshot_id=snap.id,
                 oracle_id=data.get("oracle_id") or data.get("id") or "",
-                scryfall_id=data.get("id") or "",
+                scryfall_id=scryfall_id or data.get("id") or "",
                 name=name,
                 name_normalized=normalize_name(name.split("//")[0]),
                 mana_cost=mana_cost,
@@ -60,7 +76,7 @@ class StandardCatalogService:
                 colors=list(data.get("colors") or []),
                 color_identity=list(data.get("color_identity") or []),
                 keywords=list(data.get("keywords") or []),
-                set_code=(data.get("set") or "").upper() or None,
+                set_code=set_code,
                 collector_number=str(data["collector_number"])
                 if data.get("collector_number") is not None
                 else None,
@@ -73,8 +89,48 @@ class StandardCatalogService:
         snap.card_count = count
         await self.session.commit()
         await self.session.refresh(snap)
-        log.info("standard_catalog_sync_done", count=count, snapshot_id=snap.id)
+        log.info(
+            "standard_catalog_sync_done",
+            count=count,
+            snapshot_id=snap.id,
+            premiere_resolved=resolved,
+        )
         return snap
+
+    async def _premiere_set_fields(
+        self,
+        data: dict[str, Any],
+        sets_by_code: dict[str, dict[str, Any]],
+    ) -> tuple[str | None, str | None, str | None]:
+        """Return (set_code, scryfall_id, set_type) preferring expansion/core printings."""
+        code = (data.get("set") or "").upper() or None
+        set_type = data.get("set_type")
+        if not set_type and code:
+            meta = sets_by_code.get(code) or sets_by_code.get(code.lower())
+            set_type = meta.get("set_type") if meta else None
+        if is_premiere_set_type(set_type):
+            return code, data.get("id"), set_type
+
+        oracle_id = data.get("oracle_id")
+        if not oracle_id:
+            return code, data.get("id"), set_type
+
+        try:
+            prints = await self.scryfall.search(
+                f"oracleid:{oracle_id}", unique="prints"
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("premiere_resolve_failed", oracle_id=oracle_id, error=str(exc))
+            return code, data.get("id"), set_type
+
+        best = pick_premiere_printing(prints)
+        if not best:
+            return code, data.get("id"), set_type
+        return (
+            (best.get("set") or "").upper() or None,
+            best.get("id"),
+            best.get("set_type"),
+        )
 
     async def latest_snapshot(self) -> FormatSnapshot | None:
         result = await self.session.execute(
@@ -97,13 +153,17 @@ class StandardCatalogService:
         return {r.name.split("//")[0].strip() for r in rows}
 
     async def set_codes(self) -> list[str]:
+        """Distinct premiere Standard set codes for the /analyze_set picker."""
         result = await self.session.execute(
             select(StandardCardCatalog.set_code).where(
                 StandardCardCatalog.set_code.is_not(None)
             )
         )
-        codes = {row[0] for row in result.all() if row[0]}
-        return sorted(codes)
+        counts = Counter(row[0] for row in result.all() if row[0])
+        if not counts:
+            return []
+        sets_by_code = index_sets_by_code(await self.scryfall.get_sets())
+        return filter_premiere_set_codes(dict(counts), sets_by_code)
 
     async def cards_in_set(self, set_code: str) -> list[StandardCardCatalog]:
         code = set_code.upper()

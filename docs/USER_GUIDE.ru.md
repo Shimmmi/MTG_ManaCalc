@@ -53,6 +53,19 @@ Telegram-бот: [**@Mtg_manacalc_bot**](https://t.me/Mtg_manacalc_bot)
 
 Затем: `/analyze_set` → кнопки set codes → reasoning-модель → job в БД.
 
+Пикер сетов показывает только premiere-продукты (`expansion` / `core`) с достаточным числом карт в каталоге (без EDH/masters/дуэлей и единичных репринтов). Сортировка — по дате выхода (новые сверху).
+
+### Reasoning-модели (`/analyze_set`, `/analyze_card`)
+
+В `.env` (через запятую — несколько кнопок в пикере):
+
+```env
+ROUTERAI_REASONING_MODEL=openai/o3
+ROUTERAI_REASONING_MODELS=openai/o3,openai/gpt-4o,deepseek/deepseek-r1
+```
+
+После правки — перезапуск бота. Slug’и должны быть доступны на RouterAI.
+
 | Симптом | Команда |
 |---------|---------|
 | `/analyze_set` без сетов / «Каталог пуст» | `/sync_cards` |
@@ -60,6 +73,7 @@ Telegram-бот: [**@Mtg_manacalc_bot**](https://t.me/Mtg_manacalc_bot)
 | `/adjust` — мало легальных земель | `/sync_lands` |
 | Meta / land rates устарели | `/sync_meta` |
 | `Admin only.` | id в `ADMIN_IDS`, перезапуск бота |
+| В пикере одна модель / не та модель | `ROUTERAI_REASONING_MODELS` в `.env` + рестарт |
 
 ---
 

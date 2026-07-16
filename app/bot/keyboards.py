@@ -87,16 +87,44 @@ def sync_cards_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def set_picker_keyboard(set_codes: list[str]) -> InlineKeyboardMarkup:
+SET_PICKER_PAGE_SIZE = 24
+
+
+def set_picker_keyboard(
+    set_codes: list[str], *, page: int = 0
+) -> InlineKeyboardMarkup:
+    total = len(set_codes)
+    pages = max(1, (total + SET_PICKER_PAGE_SIZE - 1) // SET_PICKER_PAGE_SIZE)
+    page = max(0, min(page, pages - 1))
+    chunk = set_codes[page * SET_PICKER_PAGE_SIZE : (page + 1) * SET_PICKER_PAGE_SIZE]
+
     rows: list[list[InlineKeyboardButton]] = []
     row: list[InlineKeyboardButton] = []
-    for code in set_codes[:24]:
+    for code in chunk:
         row.append(InlineKeyboardButton(text=code, callback_data=f"aset:{code}"))
         if len(row) == 4:
             rows.append(row)
             row = []
     if row:
         rows.append(row)
+
+    if pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(
+                InlineKeyboardButton(text="←", callback_data=f"asetpage:{page - 1}")
+            )
+        nav.append(
+            InlineKeyboardButton(
+                text=f"{page + 1}/{pages}", callback_data="asetpage:noop"
+            )
+        )
+        if page < pages - 1:
+            nav.append(
+                InlineKeyboardButton(text="→", callback_data=f"asetpage:{page + 1}")
+            )
+        rows.append(nav)
+
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

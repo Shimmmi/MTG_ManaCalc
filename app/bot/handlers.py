@@ -62,7 +62,7 @@ HELP_TEXT = """\
 
 <b>Админ</b>
 Порядок sync: /sync_lands → /sync_cards → /sync_meta
-/analyze_set — нужен /sync_cards (иначе каталог пуст)
+/analyze_set — нужен /sync_cards; модели: ROUTERAI_REASONING_MODELS в .env
 
 <b>Важно</b>
 • После /analyze AI не предлагается (ротация)
@@ -875,7 +875,7 @@ async def cmd_analyze_set(message: Message, state: FSMContext, **data: Any) -> N
             )
             return
         models = settings.routerai_reasoning_models or [settings.routerai_reasoning_model]
-        await state.update_data(aset_models=models)
+        await state.update_data(aset_models=models, aset_codes=codes)
         await message.answer(
             "Выберите сет для high-reasoning анализа карт:",
             reply_markup=set_picker_keyboard(codes),
@@ -883,6 +883,47 @@ async def cmd_analyze_set(message: Message, state: FSMContext, **data: Any) -> N
     except Exception as exc:  # noqa: BLE001
         log.exception("analyze_set_failed")
         await message.answer(f"Ошибка /analyze_set: {exc}")
+
+
+@router.callback_query(F.data.startswith("asetpage:"))
+async def on_analyze_set_page(callback: CallbackQuery, state: FSMContext, **data: Any) -> None:
+    settings = _settings(data)
+    if not callback.from_user or callback.from_user.id not in settings.admin_ids:
+        try:
+            await callback.answer("Admin only.", show_alert=True)
+        except TelegramBadRequest:
+            pass
+        return
+    raw = (callback.data or "").split(":", 1)[-1]
+    if raw == "noop":
+        try:
+            await callback.answer()
+        except TelegramBadRequest:
+            pass
+        return
+    try:
+        page = int(raw)
+    except ValueError:
+        try:
+            await callback.answer()
+        except TelegramBadRequest:
+            pass
+        return
+    codes = (await state.get_data()).get("aset_codes") or []
+    try:
+        await callback.answer()
+    except TelegramBadRequest:
+        pass
+    if callback.message:
+        try:
+            await callback.message.edit_reply_markup(
+                reply_markup=set_picker_keyboard(codes, page=page)
+            )
+        except TelegramBadRequest:
+            await callback.message.answer(
+                "Выберите сет:",
+                reply_markup=set_picker_keyboard(codes, page=page),
+            )
 
 
 @router.callback_query(F.data.startswith("aset:"))

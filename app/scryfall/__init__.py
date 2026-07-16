@@ -111,6 +111,7 @@ class ScryfallClient:
         self.user_agent = user_agent
         self._limiter = RateLimiter(min_interval_ms)
         self._client: httpx.AsyncClient | None = None
+        self._sets_cache: list[dict[str, Any]] | None = None
 
     async def __aenter__(self) -> ScryfallClient:
         self._client = httpx.AsyncClient(
@@ -191,6 +192,13 @@ class ScryfallClient:
         if data.get("object") == "error":
             return None
         return data
+
+    async def get_sets(self) -> list[dict[str, Any]]:
+        if self._sets_cache is not None:
+            return self._sets_cache
+        data = await self._request("GET", "/sets")
+        self._sets_cache = list(data.get("data") or [])
+        return self._sets_cache
 
 
 class CardResolver:
