@@ -91,7 +91,8 @@ ROUTERAI_REASONING_MODELS=openai/o3,openai/gpt-4o,deepseek/deepseek-r1
 1. Админ: `/sync_cards` → полный Standard catalog.
 2. Админ: `/analyze_set` → выбрать сет и reasoning-модель → карты пишутся в `card_intelligence` (роли, needs/provides tags, **effective MV**, cost modifiers).
 3. Или точечно: `/analyze_card Eddymurk Crab` — в БД попадёт, что карта часто стоит ~2, а не 7.
-4. Пользователь: `/byd Eddymurk Crab` — детерминированная сборка по синергии + манабаза, только карты из catalog.
+4. Параллельно с БД анализ сохраняется в Markdown: [`docs/card_intelligence/`](card_intelligence/) (`SET/card-name.md`, индексы `_index.md`). Удобно для ручного ревью в git.
+5. Пользователь: `/byd Eddymurk Crab` — детерминированная сборка по синергии + манабаза, только карты из catalog.
 
 Если intel нет: бот попросит сначала `/analyze_card`.
 

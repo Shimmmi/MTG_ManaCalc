@@ -76,6 +76,11 @@ class Settings(BaseSettings):
     ai_user_daily_limit: int = Field(default=20, alias="AI_USER_DAILY_LIMIT")
     card_analysis_concurrency: int = Field(default=1, alias="CARD_ANALYSIS_CONCURRENCY")
     card_analysis_max_per_job: int = Field(default=400, alias="CARD_ANALYSIS_MAX_PER_JOB")
+    # Markdown export of card intelligence (parallel to DB) for manual review
+    card_intel_docs_dir: str = Field(
+        default="docs/card_intelligence",
+        alias="CARD_INTEL_DOCS_DIR",
+    )
 
     # Meta — magic.gg (Spicerack shut down May 2026; SPICERACK_* ignored)
     magicgg_base_url: str = Field(

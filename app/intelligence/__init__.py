@@ -56,6 +56,7 @@ class CatalogCardRef:
     keywords: list[str]
     snapshot_id: int | None
     is_land: bool = False
+    set_code: str | None = None
 
     @classmethod
     def from_catalog(cls, card: StandardCardCatalog) -> CatalogCardRef:
@@ -71,6 +72,7 @@ class CatalogCardRef:
             keywords=list(card.keywords or []),
             snapshot_id=card.snapshot_id,
             is_land=bool(card.is_land),
+            set_code=(card.set_code or None),
         )
 
 
@@ -376,7 +378,17 @@ async def analyze_one_card(
             raw=raw,
         )
         await rebuild_synergy_edges(session, ref.oracle_id)
-        return row
+    try:
+        from app.intelligence.markdown_export import export_card_intelligence_safe
+
+        export_card_intelligence_safe(
+            row,
+            set_code=ref.set_code,
+            docs_root=settings.card_intel_docs_dir,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("card_intel_md_hook_failed", name=ref.name, error=str(exc))
+    return row
 
 
 async def create_set_job(
@@ -565,6 +577,14 @@ async def run_set_job(
     )
     # Attach for handler UX (not a DB column)
     setattr(job, "skipped_existing", skipped_existing)
+    try:
+        from app.intelligence.markdown_export import rebuild_root_index, rebuild_set_index
+
+        set_code = (job.set_code or "_unknown").upper()
+        rebuild_set_index(set_code, docs_root=settings.card_intel_docs_dir)
+        rebuild_root_index(docs_root=settings.card_intel_docs_dir)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("card_intel_md_index_failed", error=str(exc), job_id=job_id)
     return job
 
 
