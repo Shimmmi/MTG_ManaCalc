@@ -44,6 +44,7 @@ Telegram-бот: [**@Mtg_manacalc_bot**](https://t.me/Mtg_manacalc_bot)
 | `/sync_cards` | Каталог всех `legal:standard` карт → `/analyze_set`, `/byd` |
 | `/sync_meta` | Meta-ставки земель (magic.gg Standard ranked + paper tops) |
 | `/analyze_set` | High-reasoning анализ карт **по сету** (бюджет) |
+| `/export_intel_md [SET]` | Выгрузить уже готовый card intel из БД в `docs/card_intelligence/` (без AI) |
 
 ### Порядок sync (свежая БД / после ротации)
 

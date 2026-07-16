@@ -63,3 +63,86 @@ def test_card_to_markdown_contains_sections():
     md = card_to_markdown(_sample_intel(), set_code="WOE")
     for heading in ("## Roles", "## Provides", "## Needs", "## Notes (RU)"):
         assert heading in md
+
+
+def test_bulk_export_from_db(tmp_path: Path):
+    import asyncio
+    import tempfile
+
+    from app.config import Settings
+    from app.db import create_engine, create_session_factory, init_db
+    from app.db.models import FormatSnapshot, StandardCardCatalog
+    from app.intelligence import upsert_intelligence
+    from app.intelligence.markdown_export import export_intelligence_to_markdown
+
+    async def _run() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "t.db"
+            settings = Settings.model_validate(
+                {
+                    "BOT_TOKEN": "t",
+                    "DATABASE_URL": f"sqlite+aiosqlite:///{db_path}",
+                    "CARD_INTEL_DOCS_DIR": str(tmp_path),
+                }
+            )
+            engine = create_engine(settings)
+            await init_db(engine)
+            sf = create_session_factory(engine)
+            async with sf() as session:
+                snap = FormatSnapshot(format_name="standard", card_count=1, notes="t")
+                session.add(snap)
+                await session.flush()
+                session.add(
+                    StandardCardCatalog(
+                        snapshot_id=snap.id,
+                        oracle_id="oid-1",
+                        scryfall_id="s1",
+                        name="Hamato Guardian Stance",
+                        name_normalized="hamato guardian stance",
+                        mana_cost="{1}{W}",
+                        cmc=2.0,
+                        type_line="Instant",
+                        oracle_text="Test",
+                        colors=["W"],
+                        color_identity=["W"],
+                        keywords=[],
+                        set_code="TMT",
+                        is_land=False,
+                        legal_standard=True,
+                    )
+                )
+                await session.commit()
+                await upsert_intelligence(
+                    session,
+                    {
+                        "oracle_id": "oid-1",
+                        "name": "Hamato Guardian Stance",
+                        "roles": [{"tag": "threat", "w": 0.9}],
+                        "archetypes": [{"tag": "aggro", "w": 0.5}],
+                        "printed_mv": 2.0,
+                        "effective_mv_typical": 2.0,
+                        "cost_modifiers": [],
+                        "needs_tags": [],
+                        "provides_tags": [],
+                        "synergy_keywords": [],
+                        "anti_synergy": [],
+                        "mana_colors": ["W"],
+                        "curve_impact": None,
+                        "notes_ru": "bulk",
+                        "synergy_with_hints": [],
+                    },
+                    model="m",
+                    snapshot_id=snap.id,
+                    raw={},
+                )
+                out = await export_intelligence_to_markdown(
+                    session, set_code="TMT", docs_root=tmp_path
+                )
+            assert out.written == 1
+            assert out.sets.get("TMT") == 1
+            md = tmp_path / "TMT" / "hamato-guardian-stance.md"
+            assert md.exists()
+            assert "bulk" in md.read_text(encoding="utf-8")
+            await engine.dispose()
+
+    asyncio.run(_run())

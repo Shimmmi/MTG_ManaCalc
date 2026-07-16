@@ -63,6 +63,7 @@ HELP_TEXT = """\
 <b>Админ</b>
 Порядок sync: /sync_lands → /sync_cards → /sync_meta
 /analyze_set — нужен /sync_cards; модели: ROUTERAI_REASONING_MODELS в .env
+/export_intel_md [SET] — выгрузить уже готовый card intel в docs/ (без AI)
 
 <b>Важно</b>
 • После /analyze AI не предлагается (ротация)
@@ -878,6 +879,48 @@ async def cmd_sync_meta(message: Message, **data: Any) -> None:
                 exc, host_hint=settings.magicgg_base_url or "magic.gg"
             )
         await message.answer(f"Meta sync failed: {err_text}")
+
+
+@router.message(Command("export_intel_md"))
+async def cmd_export_intel_md(message: Message, **data: Any) -> None:
+    """Dump existing card_intelligence from DB to docs/ Markdown (no AI)."""
+    settings = _settings(data)
+    if not message.from_user or message.from_user.id not in settings.admin_ids:
+        await message.answer("Admin only.")
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    set_code = parts[1].strip().upper() if len(parts) >= 2 and parts[1].strip() else None
+    from app.intelligence.markdown_export import export_intelligence_to_markdown
+
+    status = await message.answer(
+        f"Экспорт card intel → MD"
+        + (f" (сет <b>{set_code}</b>)" if set_code else " (все сеты)")
+        + "…"
+    )
+    session_factory = _session_factory(data)
+    try:
+        async with session_factory() as session:
+            result = await export_intelligence_to_markdown(
+                session,
+                set_code=set_code,
+                docs_root=settings.card_intel_docs_dir,
+            )
+        sets_bit = ", ".join(
+            f"{code}={n}" for code, n in sorted(result.sets.items())[:12]
+        )
+        if len(result.sets) > 12:
+            sets_bit += f" …(+{len(result.sets) - 12})"
+        await status.edit_text(
+            f"MD export ok: written <b>{result.written}</b>"
+            f", skipped_stale {result.skipped_stale}"
+            f", no_catalog {result.missing_catalog}"
+            f", errors {len(result.errors)}.\n"
+            f"Sets: {sets_bit or '—'}\n"
+            f"<code>{settings.card_intel_docs_dir}</code>"
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.exception("export_intel_md_failed")
+        await status.edit_text(f"MD export failed: {exc}")
 
 
 @router.message(Command("analyze_set"))

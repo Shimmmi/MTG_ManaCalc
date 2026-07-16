@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from app.db.models import CardIntelligence
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models import CardIntelligence, StandardCardCatalog
 from app.intelligence.ontology import flatten_tags, tag_weights
 from app.logging_setup import get_logger
 
@@ -175,3 +179,73 @@ def export_card_intelligence_safe(
             error=str(exc),
         )
         return None
+
+
+@dataclass
+class ExportIntelMdResult:
+    written: int = 0
+    skipped_stale: int = 0
+    missing_catalog: int = 0
+    sets: dict[str, int] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+
+
+async def export_intelligence_to_markdown(
+    session: AsyncSession,
+    *,
+    set_code: str | None = None,
+    docs_root: str | Path | None = None,
+    include_stale: bool = False,
+) -> ExportIntelMdResult:
+    """
+    Dump existing card_intelligence rows to Markdown (no AI).
+
+    set_code=None → all sets that appear in Standard catalog for intel rows.
+    """
+    result = ExportIntelMdResult()
+    root = docs_root_from_settings(docs_root)
+
+    q = (
+        select(CardIntelligence, StandardCardCatalog.set_code)
+        .outerjoin(
+            StandardCardCatalog,
+            StandardCardCatalog.oracle_id == CardIntelligence.oracle_id,
+        )
+        .order_by(CardIntelligence.name)
+    )
+    if set_code:
+        q = q.where(StandardCardCatalog.set_code == set_code.upper())
+
+    rows = (await session.execute(q)).all()
+    touched_sets: set[str] = set()
+
+    for intel, cat_set in rows:
+        if intel.stale and not include_stale:
+            result.skipped_stale += 1
+            continue
+        code = (cat_set or "_unknown").upper()
+        if cat_set is None:
+            result.missing_catalog += 1
+        path = export_card_intelligence_safe(
+            intel, set_code=code, docs_root=root
+        )
+        if path is None:
+            result.errors.append(intel.name)
+            continue
+        result.written += 1
+        result.sets[code] = result.sets.get(code, 0) + 1
+        touched_sets.add(code)
+
+    for code in sorted(touched_sets):
+        rebuild_set_index(code, docs_root=root)
+    if touched_sets or set_code is None:
+        rebuild_root_index(docs_root=root)
+
+    log.info(
+        "card_intel_md_bulk_export",
+        written=result.written,
+        skipped_stale=result.skipped_stale,
+        sets=len(result.sets),
+        filter_set=set_code,
+    )
+    return result

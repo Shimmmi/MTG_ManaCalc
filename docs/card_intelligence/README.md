@@ -2,6 +2,13 @@
 
 После `/analyze_card` и `/analyze_set` бот пишет сюда читаемые копии анализа **параллельно с SQLite** (`card_intelligence`).
 
+Уже проанализированные сеты (без повторного AI):
+
+```text
+/export_intel_md          # все сеты из БД
+/export_intel_md TMT      # один сет
+```
+
 ## Layout
 
 ```text
