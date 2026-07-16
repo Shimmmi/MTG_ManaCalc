@@ -659,6 +659,84 @@ def _candidate_whitelist(
     return sorted(names)
 
 
+def apply_ai_swaps(
+    deck: Deck,
+    swaps: list[dict],
+    *,
+    card_by_name: dict[str, Card] | None = None,
+) -> Deck:
+    """
+    Apply validated AI land/card swaps to mainboard.
+
+    Each swap: {cut: str|None, add: str|None, qty: int}.
+    Missing cut in deck is skipped; add uses deck copy, card_by_name, or a land stub.
+    """
+    extras = {_short_name(k).lower(): v for k, v in (card_by_name or {}).items()}
+
+    # Preserve first-seen Card object per short name (case-insensitive key)
+    cards: dict[str, Card] = {}
+    qtys: dict[str, int] = {}
+    order: list[str] = []
+    for entry in deck.mainboard:
+        key = _short_name(entry.card.name).lower()
+        if key not in cards:
+            cards[key] = entry.card
+            order.append(key)
+            qtys[key] = 0
+        qtys[key] += int(entry.quantity)
+
+    for raw in swaps:
+        cut = str(raw.get("cut") or "").strip()
+        add = str(raw.get("add") or "").strip()
+        qty = max(1, min(int(raw.get("qty") or 1), 4))
+        if cut:
+            ck = _short_name(cut).lower()
+            if ck in qtys and qtys[ck] > 0:
+                qtys[ck] = max(0, qtys[ck] - qty)
+        if add:
+            ak = _short_name(add).lower()
+            if ak not in cards:
+                card = extras.get(ak)
+                if card is None:
+                    colors: list[str] = []
+                    for c, basic in BASIC_NAMES.items():
+                        if basic.lower() == ak:
+                            colors = [c]
+                            break
+                    card = Card(
+                        oracle_id="",
+                        scryfall_id="",
+                        name=add.split("//")[0].strip(),
+                        mana_cost=ManaCost.parse("", 0),
+                        type_line="Basic Land" if colors else "Land",
+                        oracle_text="",
+                        colors=[],
+                        color_identity=list(colors),
+                        produced_mana=list(colors) or None,
+                        legalities={"standard": "legal"},
+                        layout="normal",
+                    )
+                cards[ak] = card
+                order.append(ak)
+                qtys[ak] = 0
+            qtys[ak] = qtys.get(ak, 0) + qty
+
+    main: list[DeckEntry] = []
+    for key in order:
+        q = qtys.get(key, 0)
+        if q <= 0:
+            continue
+        main.append(DeckEntry(card=cards[key], quantity=q, board="main"))
+
+    return Deck(
+        mainboard=main,
+        sideboard=list(deck.sideboard),
+        format_name=deck.format_name,
+        archetype=deck.archetype,
+        unresolved=list(deck.unresolved),
+    )
+
+
 def apply_diff_to_deck(deck: Deck, diff: ManabaseDiff) -> Deck:
     """Return new Deck with land package replaced by resulting_lands."""
     nonlands = list(deck.nonland_entries())

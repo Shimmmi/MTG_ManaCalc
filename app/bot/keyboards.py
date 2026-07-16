@@ -54,6 +54,24 @@ def adjust_keyboard(*, ai_enabled: bool = False) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def ai_advice_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Принять", callback_data="aiadv:accept"),
+                InlineKeyboardButton(text="Отклонить", callback_data="aiadv:reject"),
+            ]
+        ]
+    )
+
+
+def analyze_mode_keyboard(*, show_set: bool = False) -> InlineKeyboardMarkup:
+    row = [InlineKeyboardButton(text="Колода", callback_data="anlz:deck")]
+    if show_set:
+        row.append(InlineKeyboardButton(text="Сет", callback_data="anlz:set"))
+    return InlineKeyboardMarkup(inline_keyboard=[row])
+
+
 def model_picker_keyboard(models: list[str]) -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton(text=m[:40], callback_data=f"model:{i}")]

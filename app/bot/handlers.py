@@ -7,7 +7,7 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, Message, User
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.advice import build_advice
@@ -18,6 +18,8 @@ from app.analysis import (
 )
 from app.bot.keyboards import (
     adjust_keyboard,
+    ai_advice_keyboard,
+    analyze_mode_keyboard,
     archetype_keyboard,
     main_menu,
     model_picker_keyboard,
@@ -43,14 +45,14 @@ HELP_TEXT = """\
 <b>ManaCalc</b> — mana base + сборка колоды (Standard)
 
 <b>Сценарий:</b>
-1. /analyze — деклист
+1. /analyze — колода (или сет для админа)
 2. /simulate — стабильность маны
 3. /adjust — правки земель
 4. /byd — собрать колоду вокруг карты
 5. /export — Arena
 
 <b>Команды</b>
-/analyze — загрузить колоду
+/analyze — выбор: колода или сет (сет — админ)
 /simulate — land drop / cast on curve
 /adjust — хирургия манабазы
 /byd — build your deck вокруг карты
@@ -62,7 +64,7 @@ HELP_TEXT = """\
 
 <b>Админ</b>
 Порядок sync: /sync_lands → /sync_cards → /sync_meta
-/analyze_set — нужен /sync_cards; модели: ROUTERAI_REASONING_MODELS в .env
+/analyze → Сет или /analyze_set — нужен /sync_cards; модели: ROUTERAI_REASONING_MODELS в .env
 /export_intel_md [SET] — выгрузить уже готовый card intel в docs/ (без AI)
 
 <b>Важно</b>
@@ -130,12 +132,34 @@ async def cmd_delete(message: Message, **data: Any) -> None:
 
 
 @router.message(Command("analyze"))
-async def cmd_analyze(message: Message, state: FSMContext) -> None:
-    await state.set_state(AnalyzeStates.waiting_deck)
+async def cmd_analyze(message: Message, state: FSMContext, **data: Any) -> None:
+    settings = _settings(data)
+    show_set = bool(message.from_user and message.from_user.id in settings.admin_ids)
     await message.answer(
-        "Send your decklist as text or a file (.txt, .docx, .pdf, .rtf).\n"
-        "Format is locked to <b>Standard</b>."
+        "Что анализировать?",
+        reply_markup=analyze_mode_keyboard(show_set=show_set),
     )
+
+
+@router.callback_query(F.data.startswith("anlz:"))
+async def on_analyze_mode(callback: CallbackQuery, state: FSMContext, **data: Any) -> None:
+    try:
+        await callback.answer()
+    except TelegramBadRequest:
+        pass
+    if not callback.message:
+        return
+    action = (callback.data or "").split(":", 1)[-1]
+    if action == "deck":
+        await state.set_state(AnalyzeStates.waiting_deck)
+        await callback.message.answer(
+            "Send your decklist as text or a file (.txt, .docx, .pdf, .rtf).\n"
+            "Format is locked to <b>Standard</b>."
+        )
+        return
+    if action == "set":
+        await _start_analyze_set(callback.message, state, data, from_user=callback.from_user)
+        return
 
 
 @router.message(AnalyzeStates.waiting_deck, F.document)
@@ -699,10 +723,96 @@ async def _run_adjust_ai(
         text += "\n".join(
             f"• −{s.get('cut') or '—'} → +{s.get('qty')} {s.get('add')}" for s in swaps[:8]
         )
+        await state.update_data(last_ai_swaps=swaps)
+        markup = ai_advice_keyboard()
+    else:
+        await state.update_data(last_ai_swaps=[])
+        markup = None
     try:
-        await status.edit_text(text[:4000])
+        await status.edit_text(text[:4000], reply_markup=markup)
     except TelegramBadRequest:
-        await message.answer(text[:4000])
+        await message.answer(text[:4000], reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("aiadv:"))
+async def on_ai_advice(callback: CallbackQuery, state: FSMContext, **data: Any) -> None:
+    try:
+        await callback.answer()
+    except TelegramBadRequest:
+        pass
+    if not callback.message:
+        return
+    action = (callback.data or "").split(":", 1)[-1]
+    fsm = await state.get_data()
+
+    if action == "reject":
+        await state.update_data(last_ai_swaps=[])
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except TelegramBadRequest:
+            pass
+        await callback.message.answer("AI-советы отклонены.")
+        return
+
+    if action != "accept":
+        return
+
+    swaps = list(fsm.get("last_ai_swaps") or [])
+    if not swaps:
+        await callback.message.answer("Нет сохранённых AI swaps — снова AI-разбор.")
+        return
+
+    deck = await _load_deck_from_callback(callback, state, data)
+    if not deck:
+        await callback.message.answer("Сначала /analyze.")
+        return
+
+    from app.catalog.manabase import apply_ai_swaps
+
+    # Resolve add names not already in the deck
+    need_names: list[str] = []
+    deck_names = {e.card.name.split("//")[0].strip().lower() for e in deck.mainboard}
+    for s in swaps:
+        add = str(s.get("add") or "").strip()
+        if add and add.split("//")[0].strip().lower() not in deck_names:
+            need_names.append(add)
+
+    card_by_name: dict[str, Any] = {}
+    if need_names:
+        session_factory = _session_factory(data)
+        scryfall = _scryfall(data)
+        async with session_factory() as session:
+            resolver = CardResolver(session, scryfall)
+            resolved, _unresolved = await resolver.resolve_names(need_names)
+            for name, card in resolved.items():
+                card_by_name[name] = card
+
+    adjusted = apply_ai_swaps(deck, swaps, card_by_name=card_by_name)
+    await state.update_data(
+        last_deck=adjusted.to_serializable(),
+        last_adjusted_deck=adjusted.to_serializable(),
+        last_ai_swaps=[],
+    )
+    if callback.from_user:
+        session_factory = _session_factory(data)
+        async with session_factory() as session:
+            await repo.save_deck(
+                session,
+                callback.from_user.id,
+                raw_text="",
+                deck_json=adjusted.to_serializable(),
+                analysis_json=analyze_deck(adjusted).to_dict(),
+                format_name=adjusted.format_name.value,
+                archetype=adjusted.archetype.value,
+            )
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except TelegramBadRequest:
+        pass
+    await callback.message.answer(
+        f"AI swaps применены. Main ≈ {adjusted.main_size}. "
+        "Можно /simulate или /export."
+    )
 
 
 @router.message(Command("export"))
@@ -923,10 +1033,16 @@ async def cmd_export_intel_md(message: Message, **data: Any) -> None:
         await status.edit_text(f"MD export failed: {exc}")
 
 
-@router.message(Command("analyze_set"))
-async def cmd_analyze_set(message: Message, state: FSMContext, **data: Any) -> None:
+async def _start_analyze_set(
+    message: Message,
+    state: FSMContext,
+    data: dict[str, Any],
+    *,
+    from_user: User | None = None,
+) -> None:
     settings = _settings(data)
-    if not message.from_user or message.from_user.id not in settings.admin_ids:
+    user = from_user or message.from_user
+    if not user or user.id not in settings.admin_ids:
         await message.answer("Admin only.")
         return
     from app.catalog.standard_cards import StandardCatalogService
@@ -961,6 +1077,11 @@ async def cmd_analyze_set(message: Message, state: FSMContext, **data: Any) -> N
     except Exception as exc:  # noqa: BLE001
         log.exception("analyze_set_failed")
         await message.answer(f"Ошибка /analyze_set: {exc}")
+
+
+@router.message(Command("analyze_set"))
+async def cmd_analyze_set(message: Message, state: FSMContext, **data: Any) -> None:
+    await _start_analyze_set(message, state, data)
 
 
 @router.callback_query(F.data.startswith("asetpage:"))

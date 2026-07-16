@@ -1,5 +1,5 @@
 from app.analysis import AnalysisReport, analyze_deck
-from app.catalog.manabase import build_manabase, format_decklist_text
+from app.catalog.manabase import apply_ai_swaps, build_manabase, format_decklist_text
 from app.db.models import LandCatalogEntry
 from app.domain import Archetype, Card, Deck, DeckEntry, FormatName, ManaCost
 
@@ -156,3 +156,42 @@ def test_manabase_keeps_existing_lands():
     # Need more lands toward 60: nonlands 20 → L=40, need 20 more
     assert plan.target_lands == 40
     assert sum(q for _, q in plan.picks) == 20
+
+
+def test_apply_ai_swaps_cut_tapland_add_verge():
+    verge = _card("Floodfarm Verge", "", 0, ["W", "U"], land=True)
+    deck = Deck(
+        mainboard=[
+            DeckEntry(_card("Island", "", 0, ["U"], land=True), 4),
+            DeckEntry(_card("Meticulous Archive", "", 0, ["W", "U"], land=True), 2),
+            DeckEntry(_card("Consider", "{U}", 1, ["U"]), 4),
+        ],
+        format_name=FormatName.STANDARD,
+    )
+    out = apply_ai_swaps(
+        deck,
+        [{"cut": "Meticulous Archive", "add": "Floodfarm Verge", "qty": 2}],
+        card_by_name={"Floodfarm Verge": verge},
+    )
+    qtys = {e.card.name: e.quantity for e in out.mainboard}
+    assert qtys.get("Island") == 4
+    assert "Meticulous Archive" not in qtys
+    assert qtys.get("Floodfarm Verge") == 2
+    assert qtys.get("Consider") == 4
+
+
+def test_apply_ai_swaps_missing_cut_still_adds():
+    deck = Deck(
+        mainboard=[
+            DeckEntry(_card("Island", "", 0, ["U"], land=True), 4),
+        ],
+        format_name=FormatName.STANDARD,
+    )
+    out = apply_ai_swaps(
+        deck,
+        [{"cut": "Not In Deck", "add": "Floodfarm Verge", "qty": 1}],
+        card_by_name={"Floodfarm Verge": _card("Floodfarm Verge", "", 0, ["W", "U"], land=True)},
+    )
+    qtys = {e.card.name: e.quantity for e in out.mainboard}
+    assert qtys.get("Island") == 4
+    assert qtys.get("Floodfarm Verge") == 1
