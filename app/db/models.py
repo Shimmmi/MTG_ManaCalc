@@ -219,7 +219,8 @@ class CardIntelligenceTag(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     oracle_id: Mapped[str] = mapped_column(String(64), index=True)
     tag: Mapped[str] = mapped_column(String(64), index=True)
-    kind: Mapped[str] = mapped_column(String(32), default="provides")  # needs|provides|synergy|anti
+    kind: Mapped[str] = mapped_column(String(32), default="provides")  # needs|provides|synergy|anti|role|archetype
+    weight: Mapped[float] = mapped_column(Float, default=1.0)
 
 
 class CardSynergyEdge(Base):

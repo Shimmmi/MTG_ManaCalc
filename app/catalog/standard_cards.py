@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.catalog.standard_sets import (
@@ -26,20 +26,11 @@ class StandardCatalogService:
 
     async def sync_standard_cards(self) -> FormatSnapshot:
         log.info("standard_catalog_sync_start")
+        # All Scryfall HTTP first — do not hold a SQLite write lock across network I/O.
         cards = await self.scryfall.search("legal:standard", unique="cards")
         sets_by_code = index_sets_by_code(await self.scryfall.get_sets())
-        snap = FormatSnapshot(
-            format_name="standard",
-            card_count=0,
-            notes="scryfall legal:standard",
-        )
-        self.session.add(snap)
-        await self.session.flush()
 
-        # Clear previous catalog rows (keep old snapshots metadata)
-        await self.session.execute(delete(StandardCardCatalog))
-
-        count = 0
+        prepared: list[dict[str, Any]] = []
         resolved = 0
         for data in cards:
             name = data.get("name") or ""
@@ -63,35 +54,64 @@ class StandardCatalogService:
             if (data.get("set") or "").upper() != (set_code or ""):
                 resolved += 1
 
-            entry = StandardCardCatalog(
-                snapshot_id=snap.id,
-                oracle_id=data.get("oracle_id") or data.get("id") or "",
-                scryfall_id=scryfall_id or data.get("id") or "",
-                name=name,
-                name_normalized=normalize_name(name.split("//")[0]),
-                mana_cost=mana_cost,
-                cmc=float(data.get("cmc") or 0),
-                type_line=type_line,
-                oracle_text=oracle,
-                colors=list(data.get("colors") or []),
-                color_identity=list(data.get("color_identity") or []),
-                keywords=list(data.get("keywords") or []),
-                set_code=set_code,
-                collector_number=str(data["collector_number"])
-                if data.get("collector_number") is not None
-                else None,
-                is_land="Land" in type_line,
-                legal_standard=True,
+            prepared.append(
+                {
+                    "oracle_id": data.get("oracle_id") or data.get("id") or "",
+                    "scryfall_id": scryfall_id or data.get("id") or "",
+                    "name": name,
+                    "name_normalized": normalize_name(name.split("//")[0]),
+                    "mana_cost": mana_cost,
+                    "cmc": float(data.get("cmc") or 0),
+                    "type_line": type_line,
+                    "oracle_text": oracle,
+                    "colors": list(data.get("colors") or []),
+                    "color_identity": list(data.get("color_identity") or []),
+                    "keywords": list(data.get("keywords") or []),
+                    "set_code": set_code,
+                    "collector_number": str(data["collector_number"])
+                    if data.get("collector_number") is not None
+                    else None,
+                    "is_land": "Land" in type_line,
+                }
             )
-            self.session.add(entry)
-            count += 1
 
-        snap.card_count = count
+        snap = FormatSnapshot(
+            format_name="standard",
+            card_count=0,
+            notes="scryfall legal:standard",
+        )
+        self.session.add(snap)
+        await self.session.flush()
+        await self.session.execute(delete(StandardCardCatalog))
+
+        for row in prepared:
+            self.session.add(
+                StandardCardCatalog(
+                    snapshot_id=snap.id,
+                    oracle_id=row["oracle_id"],
+                    scryfall_id=row["scryfall_id"],
+                    name=row["name"],
+                    name_normalized=row["name_normalized"],
+                    mana_cost=row["mana_cost"],
+                    cmc=row["cmc"],
+                    type_line=row["type_line"],
+                    oracle_text=row["oracle_text"],
+                    colors=row["colors"],
+                    color_identity=row["color_identity"],
+                    keywords=row["keywords"],
+                    set_code=row["set_code"],
+                    collector_number=row["collector_number"],
+                    is_land=row["is_land"],
+                    legal_standard=True,
+                )
+            )
+
+        snap.card_count = len(prepared)
         await self.session.commit()
         await self.session.refresh(snap)
         log.info(
             "standard_catalog_sync_done",
-            count=count,
+            count=len(prepared),
             snapshot_id=snap.id,
             premiere_resolved=resolved,
         )
@@ -139,8 +159,10 @@ class StandardCatalogService:
         return result.scalars().first()
 
     async def count(self) -> int:
-        result = await self.session.execute(select(StandardCardCatalog))
-        return len(result.scalars().all())
+        result = await self.session.execute(
+            select(func.count()).select_from(StandardCardCatalog)
+        )
+        return int(result.scalar_one() or 0)
 
     async def all_legal(self) -> list[StandardCardCatalog]:
         result = await self.session.execute(
@@ -160,6 +182,8 @@ class StandardCatalogService:
             )
         )
         counts = Counter(row[0] for row in result.all() if row[0])
+        # Release read txn before Scryfall HTTP.
+        await self.session.rollback()
         if not counts:
             return []
         sets_by_code = index_sets_by_code(await self.scryfall.get_sets())

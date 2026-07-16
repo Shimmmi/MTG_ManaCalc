@@ -288,6 +288,51 @@ def _rates_from_priors_only(colors: list[str]) -> dict[str, float]:
     return rates
 
 
+async def spell_rates_for_colors(
+    session: AsyncSession,
+    colors: list[str],
+    *,
+    spell_whitelist: set[str] | None = None,
+    min_rate: float = 0.0,
+) -> dict[str, float]:
+    """
+    Non-land card_name -> inclusion_rate from MetaLandStat (same table, all mainboard names).
+    Prefer whitelist of legal nonland catalog names when provided.
+    """
+    snap = await latest_ok_snapshot(session)
+    if snap is None:
+        return {}
+
+    key = color_key_from_identity(colors)
+    rates: dict[str, float] = {}
+    for candidate in color_key_fallbacks(key):
+        result = await session.execute(
+            select(MetaLandStat).where(
+                MetaLandStat.snapshot_id == snap.id,
+                MetaLandStat.color_key == candidate,
+            )
+        )
+        rows = list(result.scalars().all())
+        if not rows and candidate != "*":
+            continue
+        for row in rows:
+            name = row.land_name
+            rate = float(row.inclusion_rate)
+            if rate < min_rate:
+                continue
+            if spell_whitelist is not None:
+                wl = {normalize_name(n): n for n in spell_whitelist}
+                canon = wl.get(normalize_name(name))
+                if not canon:
+                    continue
+                name = canon
+            if name not in rates:
+                rates[name] = rate
+        if rates and candidate != "*":
+            break
+    return rates
+
+
 async def peer_staples(
     session: AsyncSession,
     colors: list[str],

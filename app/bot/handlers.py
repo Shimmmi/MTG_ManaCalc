@@ -223,18 +223,22 @@ async def _process_parsed(
         last_analysis=report.to_dict(),
     )
     analysis_text = format_analysis_message(deck, report)
-    # Enrich with effective MV from card intelligence when available
+    # Enrich with effective MV + composition from card intelligence
     try:
+        from app.analysis.composition import analyze_composition, format_composition_message
         from app.intelligence import get_intelligence
+        from app.meta import spell_rates_for_colors
 
         async with session_factory() as session:
             notes: list[str] = []
-            for e in deck.nonland_entries()[:20]:
+            intel_map = {}
+            for e in deck.nonland_entries()[:40]:
                 if not e.card.oracle_id:
                     continue
                 intel = await get_intelligence(session, e.card.oracle_id)
                 if not intel or intel.stale:
                     continue
+                intel_map[e.card.oracle_id] = intel
                 if abs(intel.effective_mv_typical - intel.printed_mv) >= 1.5:
                     notes.append(
                         f"{e.card.name}: effective MV ≈ {intel.effective_mv_typical:.1f} "
@@ -243,6 +247,29 @@ async def _process_parsed(
             if notes:
                 analysis_text += "\n\n<b>Effective MV (card intel)</b>\n"
                 analysis_text += "\n".join(f"• {n}" for n in notes[:6])
+            if intel_map:
+                from app.catalog.standard_cards import StandardCatalogService
+
+                svc = StandardCatalogService(session, scryfall)
+                nonlands = {
+                    r.name.split("//")[0].strip()
+                    for r in await svc.all_legal()
+                    if not r.is_land
+                }
+                rates = await spell_rates_for_colors(
+                    session, report.color_identity, spell_whitelist=nonlands
+                )
+                deck_names = {
+                    e.card.name.split("//")[0].strip() for e in deck.nonland_entries()
+                }
+                comp = analyze_composition(
+                    deck,
+                    intel_map,
+                    archetype=deck.archetype,
+                    spell_rates=rates,
+                    deck_names=deck_names,
+                )
+                analysis_text += "\n\n" + format_composition_message(comp)
     except Exception:  # noqa: BLE001
         pass
 
@@ -988,7 +1015,12 @@ async def on_reasoning_model(callback: CallbackQuery, state: FSMContext, **data:
         return
 
     from app.catalog.standard_cards import StandardCatalogService
-    from app.intelligence import create_set_job, run_set_job
+    from app.intelligence import (
+        CatalogCardRef,
+        create_set_job,
+        find_resumable_set_job,
+        run_set_job,
+    )
 
     session_factory = _session_factory(data)
     scryfall = _scryfall(data)
@@ -999,34 +1031,57 @@ async def on_reasoning_model(callback: CallbackQuery, state: FSMContext, **data:
     async with session_factory() as session:
         svc = StandardCatalogService(session, scryfall)
         cards = await svc.cards_in_set(set_code)
-        # Prefer non-lands for intel budget; lands less critical for BYD synergy
         cards = sorted(cards, key=lambda c: (c.is_land, c.name))
         if not cards:
             await status.edit_text(f"В сете {set_code} нет карт в каталоге.")
             return
-        job = await create_set_job(
-            session,
-            set_code,
-            model=model,
-            created_by=callback.from_user.id,
-            cards=cards,
-        )
+        refs = [CatalogCardRef.from_catalog(c) for c in cards]
+        existing = await find_resumable_set_job(session, set_code, model=model)
+        if existing is not None:
+            job = existing
+            # Keep total aligned with current catalog size
+            if job.total != len(refs):
+                job.total = len(refs)
+                await session.commit()
+            resumed = True
+        else:
+            job = await create_set_job(
+                session,
+                set_code,
+                model=model,
+                created_by=callback.from_user.id,
+                cards=refs,
+            )
+            resumed = False
+        job_id = job.id
+        job_total = job.total
 
-        async def progress(j) -> None:
-            try:
-                await status.edit_text(
-                    f"Job #{j.id} {set_code}: {j.done_count}/{j.total} "
-                    f"(fail {j.failed_count}) · last {j.cursor_name}"
-                )
-            except TelegramBadRequest:
-                pass
+    if resumed:
+        try:
+            await status.edit_text(
+                f"Продолжаю job #{job_id} {set_code}: "
+                f"было {job.done_count}/{job_total} — пропускаю готовые, дальше AI…"
+            )
+        except TelegramBadRequest:
+            pass
 
-        job = await run_set_job(
-            session, settings, job.id, cards, progress_cb=progress
-        )
+    async def progress(j, *, skipped_existing: int = 0) -> None:
+        try:
+            skip_bit = f" · skip {skipped_existing}" if skipped_existing else ""
+            await status.edit_text(
+                f"Job #{j.id} {set_code}: {j.done_count}/{j.total} "
+                f"(fail {j.failed_count}){skip_bit} · last {j.cursor_name}"
+            )
+        except TelegramBadRequest:
+            pass
+
+    job = await run_set_job(
+        session_factory, settings, job_id, refs, progress_cb=progress
+    )
+    skipped = int(getattr(job, "skipped_existing", 0) or 0)
     await status.edit_text(
         f"Готово job #{job.id}: done {job.done_count}, failed {job.failed_count}, "
-        f"total {job.total}."
+        f"skipped_existing {skipped}, total {job_total}."
     )
 
 
@@ -1067,7 +1122,7 @@ async def _run_analyze_card(message: Message, data: dict[str, Any], name: str) -
 
     status = await message.answer(f"Анализирую <b>{name}</b>…")
     from app.catalog.standard_cards import StandardCatalogService
-    from app.intelligence import analyze_one_card
+    from app.intelligence import CatalogCardRef, analyze_one_card
 
     async with session_factory() as session:
         svc = StandardCatalogService(session, scryfall)
@@ -1081,20 +1136,25 @@ async def _run_analyze_card(message: Message, data: dict[str, Any], name: str) -
                 "Проверьте имя или /sync_cards."
             )
             return
-        try:
-            row = await analyze_one_card(session, settings, card)
-        except Exception as exc:  # noqa: BLE001
-            await status.edit_text(f"Ошибка: {exc}")
-            return
+        ref = CatalogCardRef.from_catalog(card)
+
+    try:
+        row = await analyze_one_card(session_factory, settings, ref)
+    except Exception as exc:  # noqa: BLE001
+        await status.edit_text(f"Ошибка: {exc}")
+        return
     if not row:
         await status.edit_text("AI не вернул анализ. Проверьте ROUTERAI_API_KEY / модель.")
         return
+    from app.intelligence.ontology import flatten_tags
+
     await status.edit_text(
         f"<b>{row.name}</b>\n"
-        f"Roles: {', '.join(row.roles or [])}\n"
+        f"Roles: {', '.join(flatten_tags(row.roles)) or '—'}\n"
+        f"Arch: {', '.join(flatten_tags(row.archetypes)) or '—'}\n"
         f"Printed MV {row.printed_mv:.0f} → effective ≈ {row.effective_mv_typical:.1f}\n"
-        f"Needs: {', '.join(row.needs_tags or []) or '—'}\n"
-        f"Provides: {', '.join(row.provides_tags or []) or '—'}\n"
+        f"Needs: {', '.join(flatten_tags(row.needs_tags)) or '—'}\n"
+        f"Provides: {', '.join(flatten_tags(row.provides_tags)) or '—'}\n"
         f"Modifiers: {', '.join(row.cost_modifiers or []) or '—'}\n"
         f"{row.notes_ru or ''}"
     )

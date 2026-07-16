@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import delete, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.ai.routerai import analyze_card_intelligence
 from app.config import Settings
@@ -15,17 +16,77 @@ from app.db.models import (
     CardSynergyEdge,
     StandardCardCatalog,
 )
+from app.intelligence.ontology import (
+    ANTI_TAGS,
+    ARCHETYPES,
+    COST_MODIFIERS_HINTS,
+    NEED_TAGS,
+    PROVIDES_ALLOWED,
+    ROLES,
+    SYNERGY_ALLOWED,
+    canonicalize,
+    flatten_tags,
+    parse_weighted_list,
+    tag_names,
+    tag_weights,
+)
 from app.logging_setup import get_logger
 from app.scryfall import normalize_name
 
 log = get_logger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
-ALLOWED_ROLES = frozenset(
-    {"threat", "enabler", "removal", "draw", "ramp", "finisher", "utility", "land", "interaction"}
-)
-ALLOWED_ARCH = frozenset({"aggro", "midrange", "control", "tempo", "ramp", "combo"})
+ALLOWED_ROLES = ROLES
+ALLOWED_ARCH = ARCHETYPES
+
+
+@dataclass(frozen=True)
+class CatalogCardRef:
+    """Detached catalog fields so AI work does not need an open DB session."""
+
+    oracle_id: str
+    name: str
+    mana_cost: str | None
+    cmc: float
+    type_line: str
+    oracle_text: str | None
+    colors: list[str]
+    color_identity: list[str]
+    keywords: list[str]
+    snapshot_id: int | None
+    is_land: bool = False
+
+    @classmethod
+    def from_catalog(cls, card: StandardCardCatalog) -> CatalogCardRef:
+        return cls(
+            oracle_id=card.oracle_id,
+            name=card.name,
+            mana_cost=card.mana_cost,
+            cmc=float(card.cmc or 0),
+            type_line=card.type_line or "",
+            oracle_text=card.oracle_text,
+            colors=list(card.colors or []),
+            color_identity=list(card.color_identity or []),
+            keywords=list(card.keywords or []),
+            snapshot_id=card.snapshot_id,
+            is_land=bool(card.is_land),
+        )
+
+
+def _parse_cost_modifiers(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        slug = canonicalize(str(item if not isinstance(item, dict) else item.get("tag") or ""))
+        if not slug:
+            continue
+        if slug in COST_MODIFIERS_HINTS or len(slug) <= 64:
+            out.append(slug[:64])
+        if len(out) >= 12:
+            break
+    return out
 
 
 def validate_intelligence(
@@ -35,23 +96,41 @@ def validate_intelligence(
     expected_oracle_id: str,
     printed_mv: float,
 ) -> dict[str, Any]:
-    """Normalize/validate AI JSON; soft-drop unknown roles/tags."""
+    """Normalize/validate AI JSON (schema v2 weighted tags). Unknown tags dropped."""
     name = str(data.get("name") or expected_name).strip()
     if normalize_name(name.split("//")[0]) != normalize_name(expected_name.split("//")[0]):
         name = expected_name
 
-    roles = [r for r in (data.get("roles") or []) if str(r).lower() in ALLOWED_ROLES]
-    roles = [str(r).lower() for r in roles] or ["utility"]
-    archetypes = [
-        a for a in (data.get("archetypes") or []) if str(a).lower() in ALLOWED_ARCH
-    ]
-    archetypes = [str(a).lower() for a in archetypes]
-
-    def _str_list(key: str) -> list[str]:
-        raw = data.get(key) or []
-        if not isinstance(raw, list):
-            return []
-        return [str(x).strip().lower().replace(" ", "_")[:64] for x in raw if str(x).strip()][:20]
+    roles = parse_weighted_list(
+        data.get("roles"), allowed=ROLES, default_w=0.7, max_items=8
+    ) or [{"tag": "utility", "w": 0.5}]
+    archetypes = parse_weighted_list(
+        data.get("archetypes"), allowed=ARCHETYPES, default_w=0.6, max_items=4
+    )
+    provides = parse_weighted_list(
+        data.get("provides") or data.get("provides_tags"),
+        allowed=PROVIDES_ALLOWED,
+        default_w=0.6,
+        max_items=12,
+    )
+    needs = parse_weighted_list(
+        data.get("needs") or data.get("needs_tags"),
+        allowed=NEED_TAGS,
+        default_w=0.6,
+        max_items=10,
+    )
+    synergy = parse_weighted_list(
+        data.get("synergy") or data.get("synergy_keywords"),
+        allowed=SYNERGY_ALLOWED,
+        default_w=0.6,
+        max_items=10,
+    )
+    anti = parse_weighted_list(
+        data.get("anti") or data.get("anti_synergy"),
+        allowed=ANTI_TAGS,
+        default_w=0.6,
+        max_items=8,
+    )
 
     try:
         eff = float(data.get("effective_mv_typical", printed_mv))
@@ -69,18 +148,26 @@ def validate_intelligence(
         "archetypes": archetypes,
         "printed_mv": printed,
         "effective_mv_typical": max(0.0, min(eff, 16.0)),
-        "cost_modifiers": _str_list("cost_modifiers"),
-        "needs_tags": _str_list("needs_tags"),
-        "provides_tags": _str_list("provides_tags"),
-        "synergy_keywords": _str_list("synergy_keywords"),
-        "anti_synergy": _str_list("anti_synergy"),
+        "cost_modifiers": _parse_cost_modifiers(data.get("cost_modifiers")),
+        "needs_tags": needs,
+        "provides_tags": provides,
+        "synergy_keywords": synergy,
+        "anti_synergy": anti,
         "mana_colors": [
             c for c in (data.get("mana_colors") or []) if str(c).upper() in "WUBRG"
         ],
         "curve_impact": str(data.get("curve_impact") or "")[:128] or None,
         "notes_ru": str(data.get("notes_ru") or "")[:2000] or None,
-        "synergy_with_hints": _str_list("synergy_with_hints"),
+        "synergy_with_hints": flatten_tags(data.get("synergy_with_hints"))[:12],
     }
+
+
+def intel_role_names(intel: CardIntelligence) -> set[str]:
+    return tag_names(intel.roles)
+
+
+def intel_arch_names(intel: CardIntelligence) -> set[str]:
+    return tag_names(intel.archetypes)
 
 
 async def upsert_intelligence(
@@ -125,22 +212,24 @@ async def upsert_intelligence(
             CardIntelligenceTag.oracle_id == validated["oracle_id"]
         )
     )
-    for tag in validated["provides_tags"]:
-        session.add(
-            CardIntelligenceTag(oracle_id=validated["oracle_id"], tag=tag, kind="provides")
-        )
-    for tag in validated["needs_tags"]:
-        session.add(
-            CardIntelligenceTag(oracle_id=validated["oracle_id"], tag=tag, kind="needs")
-        )
-    for tag in validated["synergy_keywords"]:
-        session.add(
-            CardIntelligenceTag(oracle_id=validated["oracle_id"], tag=tag, kind="synergy")
-        )
-    for tag in validated["anti_synergy"]:
-        session.add(
-            CardIntelligenceTag(oracle_id=validated["oracle_id"], tag=tag, kind="anti")
-        )
+
+    def _add_tags(items: list[dict[str, Any]], kind: str) -> None:
+        for item in items:
+            session.add(
+                CardIntelligenceTag(
+                    oracle_id=validated["oracle_id"],
+                    tag=item["tag"],
+                    kind=kind,
+                    weight=float(item.get("w", 1.0)),
+                )
+            )
+
+    _add_tags(validated["roles"], "role")
+    _add_tags(validated["archetypes"], "archetype")
+    _add_tags(validated["provides_tags"], "provides")
+    _add_tags(validated["needs_tags"], "needs")
+    _add_tags(validated["synergy_keywords"], "synergy")
+    _add_tags(validated["anti_synergy"], "anti")
 
     await session.commit()
     await session.refresh(row)
@@ -148,7 +237,7 @@ async def upsert_intelligence(
 
 
 async def rebuild_synergy_edges(session: AsyncSession, oracle_id: str) -> int:
-    """Connect card to others sharing complementary needs/provides tags."""
+    """Connect card to others using weighted need↔provide and synergy overlap."""
     result = await session.execute(
         select(CardIntelligence).where(CardIntelligence.oracle_id == oracle_id)
     )
@@ -160,9 +249,10 @@ async def rebuild_synergy_edges(session: AsyncSession, oracle_id: str) -> int:
         delete(CardSynergyEdge).where(CardSynergyEdge.from_oracle_id == oracle_id)
     )
 
-    provides = set(src.provides_tags or [])
-    needs = set(src.needs_tags or [])
-    syn = set(src.synergy_keywords or [])
+    provides = tag_weights(src.provides_tags)
+    needs = tag_weights(src.needs_tags)
+    syn = tag_weights(src.synergy_keywords)
+    anti = tag_weights(src.anti_synergy)
 
     others = await session.execute(
         select(CardIntelligence).where(
@@ -172,26 +262,31 @@ async def rebuild_synergy_edges(session: AsyncSession, oracle_id: str) -> int:
     )
     n = 0
     for other in others.scalars().all():
-        o_prov = set(other.provides_tags or [])
-        o_needs = set(other.needs_tags or [])
-        o_syn = set(other.synergy_keywords or [])
+        o_prov = tag_weights(other.provides_tags)
+        o_needs = tag_weights(other.needs_tags)
+        o_syn = tag_weights(other.synergy_keywords)
+        o_anti = tag_weights(other.anti_synergy)
         score = 0.0
         reason = "tag_overlap"
-        # This card needs what other provides
-        match_np = needs & o_prov
-        if match_np:
-            score += 2.0 * len(match_np)
-            reason = "enabler_payoff"
-        match_pn = provides & o_needs
-        if match_pn:
-            score += 2.0 * len(match_pn)
-            reason = "enabler_payoff"
-        shared = syn & o_syn
-        if shared:
-            score += 1.0 * len(shared)
+        for tag, w_need in needs.items():
+            if tag in o_prov:
+                score += 2.0 * w_need * o_prov[tag]
+                reason = "enabler_payoff"
+        for tag, w_prov in provides.items():
+            if tag in o_needs:
+                score += 2.0 * w_prov * o_needs[tag]
+                reason = "enabler_payoff"
+        for tag, w_syn in syn.items():
+            if tag in o_syn:
+                score += 1.0 * w_syn * o_syn[tag]
+        for tag, w_anti in anti.items():
+            if tag in o_syn or tag in o_prov:
+                score -= 1.5 * w_anti
+        for tag, w_anti in o_anti.items():
+            if tag in syn or tag in provides:
+                score -= 1.5 * w_anti
         if score <= 0:
             continue
-        # Soft color gate
         sc = set(src.mana_colors or [])
         oc = set(other.mana_colors or [])
         if sc and oc and not (sc & oc) and len(sc | oc) > 3:
@@ -243,42 +338,45 @@ async def mark_stale_outside_catalog(session: AsyncSession) -> int:
 
 
 async def analyze_one_card(
-    session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
-    card: StandardCardCatalog,
+    card: StandardCardCatalog | CatalogCardRef,
     *,
     model: str | None = None,
 ) -> CardIntelligence | None:
+    ref = card if isinstance(card, CatalogCardRef) else CatalogCardRef.from_catalog(card)
     payload = {
-        "oracle_id": card.oracle_id,
-        "name": card.name,
-        "mana_cost": card.mana_cost,
-        "cmc": card.cmc,
-        "type_line": card.type_line,
-        "oracle_text": card.oracle_text,
-        "colors": card.colors,
-        "color_identity": card.color_identity,
-        "keywords": card.keywords,
+        "oracle_id": ref.oracle_id,
+        "name": ref.name,
+        "mana_cost": ref.mana_cost,
+        "cmc": ref.cmc,
+        "type_line": ref.type_line,
+        "oracle_text": ref.oracle_text,
+        "colors": ref.colors,
+        "color_identity": ref.color_identity,
+        "keywords": ref.keywords,
     }
     model_name = model or settings.routerai_reasoning_model
+    # AI HTTP must not run under an open SQLite transaction.
     raw = await analyze_card_intelligence(settings, model=model_name, card_payload=payload)
     if not raw:
         return None
     validated = validate_intelligence(
         raw,
-        expected_name=card.name,
-        expected_oracle_id=card.oracle_id,
-        printed_mv=float(card.cmc or 0),
+        expected_name=ref.name,
+        expected_oracle_id=ref.oracle_id,
+        printed_mv=float(ref.cmc or 0),
     )
-    row = await upsert_intelligence(
-        session,
-        validated,
-        model=model_name,
-        snapshot_id=card.snapshot_id,
-        raw=raw,
-    )
-    await rebuild_synergy_edges(session, card.oracle_id)
-    return row
+    async with session_factory() as session:
+        row = await upsert_intelligence(
+            session,
+            validated,
+            model=model_name,
+            snapshot_id=ref.snapshot_id,
+            raw=raw,
+        )
+        await rebuild_synergy_edges(session, ref.oracle_id)
+        return row
 
 
 async def create_set_job(
@@ -287,7 +385,7 @@ async def create_set_job(
     *,
     model: str,
     created_by: int | None,
-    cards: list[StandardCardCatalog],
+    cards: list[StandardCardCatalog] | list[CatalogCardRef],
 ) -> CardAnalysisJob:
     job = CardAnalysisJob(
         set_code=set_code.upper(),
@@ -304,55 +402,171 @@ async def create_set_job(
     return job
 
 
-async def run_set_job(
+async def find_resumable_set_job(
     session: AsyncSession,
+    set_code: str,
+    *,
+    model: str,
+    stale_running_minutes: int = 15,
+) -> CardAnalysisJob | None:
+    """Latest incomplete job for set+model (pending/running, or orphaned running)."""
+    code = set_code.upper()
+    result = await session.execute(
+        select(CardAnalysisJob)
+        .where(
+            CardAnalysisJob.set_code == code,
+            CardAnalysisJob.model == model,
+            CardAnalysisJob.status.in_(("pending", "running")),
+        )
+        .order_by(CardAnalysisJob.id.desc())
+    )
+    job = result.scalars().first()
+    if job is None:
+        return None
+    if job.done_count >= job.total and job.total > 0:
+        return None
+    # Orphan running jobs are still resumable (handler will continue them).
+    _ = stale_running_minutes  # reserved for future TTL cleanup messaging
+    return job
+
+
+async def _persist_job_progress(
+    session_factory: async_sessionmaker[AsyncSession],
+    job_id: int,
+    *,
+    done_count: int,
+    failed_count: int,
+    skipped_existing: int,
+    cursor_name: str | None,
+    status: str | None = None,
+) -> CardAnalysisJob:
+    async with session_factory() as session:
+        result = await session.execute(
+            select(CardAnalysisJob).where(CardAnalysisJob.id == job_id)
+        )
+        job = result.scalar_one()
+        job.done_count = done_count
+        job.failed_count = failed_count
+        job.cursor_name = cursor_name
+        job.updated_at = datetime.now(timezone.utc)
+        if status is not None:
+            job.status = status
+        # Store skip count in error field only when finishing? Keep error clean.
+        # Use notes via cursor: optional — skipped tracked by caller return attrs.
+        await session.commit()
+        await session.refresh(job)
+        return job
+
+
+async def run_set_job(
+    session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
     job_id: int,
-    cards: list[StandardCardCatalog],
+    cards: list[StandardCardCatalog] | list[CatalogCardRef],
     *,
     progress_cb=None,
 ) -> CardAnalysisJob:
-    result = await session.execute(
-        select(CardAnalysisJob).where(CardAnalysisJob.id == job_id)
-    )
-    job = result.scalar_one()
-    job.status = "running"
-    await session.commit()
+    refs = [
+        c if isinstance(c, CatalogCardRef) else CatalogCardRef.from_catalog(c) for c in cards
+    ]
 
-    # Resume: skip already analyzed non-stale
-    existing = await session.execute(
-        select(CardIntelligence.oracle_id).where(CardIntelligence.stale.is_(False))
-    )
-    done_ids = {r[0] for r in existing.all()}
-
-    max_n = min(len(cards), settings.card_analysis_max_per_job)
-    for i, card in enumerate(cards[:max_n]):
-        if card.oracle_id in done_ids and job.cursor_name:
-            # still allow re-run if stale; skip fresh
-            intel = await get_intelligence(session, card.oracle_id)
-            if intel and not intel.stale:
-                job.done_count += 1
-                continue
-        try:
-            row = await analyze_one_card(session, settings, card, model=job.model)
-            if row:
-                job.done_count += 1
-                done_ids.add(card.oracle_id)
-            else:
-                job.failed_count += 1
-        except Exception as exc:  # noqa: BLE001
-            log.warning("analyze_set_card_failed", name=card.name, error=str(exc))
-            job.failed_count += 1
-        job.cursor_name = card.name
-        job.updated_at = datetime.now(timezone.utc)
+    async with session_factory() as session:
+        result = await session.execute(
+            select(CardAnalysisJob).where(CardAnalysisJob.id == job_id)
+        )
+        job = result.scalar_one()
+        job.status = "running"
+        model_name = job.model
+        # Keep prior failed_count on resume; recount done from intel below.
+        prior_failed = int(job.failed_count or 0)
         await session.commit()
-        if progress_cb and (i + 1) % 5 == 0:
-            await progress_cb(job)
 
-    job.status = "done"
-    await session.commit()
-    await session.refresh(job)
+    async with session_factory() as session:
+        existing = await session.execute(
+            select(CardIntelligence.oracle_id).where(CardIntelligence.stale.is_(False))
+        )
+        done_ids = {r[0] for r in existing.all()}
+        await session.rollback()
+
+    max_n = min(len(refs), settings.card_analysis_max_per_job)
+    work = refs[:max_n]
+
+    # Recount: how many already have non-stale intel (quick check, no AI).
+    skipped_existing = sum(1 for ref in work if ref.oracle_id in done_ids)
+    done_count = skipped_existing
+    failed_count = prior_failed
+    cursor_name: str | None = None
+    for ref in work:
+        if ref.oracle_id in done_ids:
+            cursor_name = ref.name
+        else:
+            break
+
+    job = await _persist_job_progress(
+        session_factory,
+        job_id,
+        done_count=done_count,
+        failed_count=failed_count,
+        skipped_existing=skipped_existing,
+        cursor_name=cursor_name,
+        status="running",
+    )
+    if progress_cb:
+        await progress_cb(job, skipped_existing=skipped_existing)
+
+    for i, ref in enumerate(work):
+        if ref.oracle_id in done_ids:
+            # Already counted in recount; keep cursor moving for UX.
+            cursor_name = ref.name
+            if progress_cb and (i + 1) % 25 == 0:
+                job = await _persist_job_progress(
+                    session_factory,
+                    job_id,
+                    done_count=done_count,
+                    failed_count=failed_count,
+                    skipped_existing=skipped_existing,
+                    cursor_name=cursor_name,
+                )
+                await progress_cb(job, skipped_existing=skipped_existing)
+            continue
+
+        try:
+            row = await analyze_one_card(
+                session_factory, settings, ref, model=model_name
+            )
+            if row:
+                done_count += 1
+                done_ids.add(ref.oracle_id)
+            else:
+                failed_count += 1
+        except Exception as exc:  # noqa: BLE001
+            log.warning("analyze_set_card_failed", name=ref.name, error=str(exc))
+            failed_count += 1
+        cursor_name = ref.name
+        job = await _persist_job_progress(
+            session_factory,
+            job_id,
+            done_count=done_count,
+            failed_count=failed_count,
+            skipped_existing=skipped_existing,
+            cursor_name=cursor_name,
+        )
+        if progress_cb and (i + 1) % 5 == 0:
+            await progress_cb(job, skipped_existing=skipped_existing)
+
+    job = await _persist_job_progress(
+        session_factory,
+        job_id,
+        done_count=done_count,
+        failed_count=failed_count,
+        skipped_existing=skipped_existing,
+        cursor_name=cursor_name,
+        status="done",
+    )
+    # Attach for handler UX (not a DB column)
+    setattr(job, "skipped_existing", skipped_existing)
     return job
+
 
 
 async def candidates_for_anchor(
@@ -361,7 +575,7 @@ async def candidates_for_anchor(
     *,
     limit: int = 80,
 ) -> list[tuple[CardIntelligence, float]]:
-    """Rank other cards by synergy edges + tag overlap."""
+    """Rank other cards by weighted synergy edges + tag overlap."""
     edges = await session.execute(
         select(CardSynergyEdge)
         .where(CardSynergyEdge.from_oracle_id == anchor_oracle_id)
@@ -379,14 +593,23 @@ async def candidates_for_anchor(
                 CardIntelligence.stale.is_(False),
             )
         )
-        a_needs = set(anchor.needs_tags or [])
-        a_prov = set(anchor.provides_tags or [])
-        a_syn = set(anchor.synergy_keywords or [])
+        a_needs = tag_weights(anchor.needs_tags)
+        a_prov = tag_weights(anchor.provides_tags)
+        a_syn = tag_weights(anchor.synergy_keywords)
         for o in others.scalars().all():
             bonus = 0.0
-            bonus += 1.5 * len(a_needs & set(o.provides_tags or []))
-            bonus += 1.5 * len(a_prov & set(o.needs_tags or []))
-            bonus += 1.0 * len(a_syn & set(o.synergy_keywords or []))
+            o_prov = tag_weights(o.provides_tags)
+            o_needs = tag_weights(o.needs_tags)
+            o_syn = tag_weights(o.synergy_keywords)
+            for tag, w in a_needs.items():
+                if tag in o_prov:
+                    bonus += 1.5 * w * o_prov[tag]
+            for tag, w in a_prov.items():
+                if tag in o_needs:
+                    bonus += 1.5 * w * o_needs[tag]
+            for tag, w in a_syn.items():
+                if tag in o_syn:
+                    bonus += 1.0 * w * o_syn[tag]
             if bonus:
                 scored[o.oracle_id] = scored.get(o.oracle_id, 0) + bonus
 
@@ -404,3 +627,15 @@ async def candidates_for_anchor(
     ranked = [(r, scored.get(r.oracle_id, 0)) for r in rows]
     ranked.sort(key=lambda t: (-t[1], t[0].name))
     return ranked[:limit]
+
+
+async def mark_intel_stale_for_v2(session: AsyncSession) -> int:
+    """Mark schema_version < 2 rows stale so admin can re-run analyze_set."""
+    result = await session.execute(select(CardIntelligence))
+    n = 0
+    for row in result.scalars().all():
+        if int(row.schema_version or 1) < SCHEMA_VERSION and not row.stale:
+            row.stale = True
+            n += 1
+    await session.commit()
+    return n

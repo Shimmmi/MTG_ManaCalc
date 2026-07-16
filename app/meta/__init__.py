@@ -8,6 +8,7 @@ from app.meta.service import (
     latest_ok_snapshot,
     maybe_sync_meta_background,
     peer_staples,
+    spell_rates_for_colors,
     sync_meta,
 )
 from app.meta.spicerack import format_http_error
@@ -22,5 +23,6 @@ __all__ = [
     "maybe_sync_meta_background",
     "peer_staples",
     "prior_weight",
+    "spell_rates_for_colors",
     "sync_meta",
 ]

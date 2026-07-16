@@ -15,13 +15,16 @@ from app.logging_setup import get_logger
 log = get_logger(__name__)
 
 
-def build_client(settings: Settings):
+def build_client(settings: Settings, *, timeout: float | None = None):
     from openai import AsyncOpenAI
 
     key = settings.effective_ai_api_key
     if not key:
         raise RuntimeError("No RouterAI/OpenAI API key configured")
-    return AsyncOpenAI(api_key=key, base_url=settings.routerai_base_url)
+    kwargs: dict[str, Any] = {"api_key": key, "base_url": settings.routerai_base_url}
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    return AsyncOpenAI(**kwargs)
 
 
 async def check_and_increment_usage(
@@ -228,28 +231,36 @@ async def analyze_card_intelligence(
     if not settings.effective_ai_api_key:
         return None
     model_name = model or settings.routerai_reasoning_model
-    client = build_client(settings)
+    # Hard cap so /analyze_set cannot hang forever on one card.
+    client = build_client(settings, timeout=120.0)
     system = (
         "You are an expert Magic: The Gathering rules and deckbuilding analyst. "
         "Analyze ONLY from the provided oracle_text, type_line, and mana_cost. "
-        "Do not invent other cards. Return STRICT JSON matching the schema."
+        "Do not invent other cards. Return STRICT JSON matching the schema. "
+        "Use ONLY tags from the ontology; unknown tags will be dropped. "
+        "Every role/archetype/provides/needs/synergy/anti entry MUST be "
+        "{\"tag\": \"...\", \"w\": 0.05-1.0}."
     )
+    from app.intelligence.ontology import ontology_prompt_block
+
+    ontology = ontology_prompt_block()
     schema_hint = {
         "oracle_id": card_payload.get("oracle_id"),
         "name": card_payload.get("name"),
-        "roles": ["threat|enabler|removal|draw|ramp|finisher|utility|land"],
-        "archetypes": ["aggro|midrange|control|tempo|ramp"],
+        "roles": [{"tag": "threat", "w": 0.95}],
+        "archetypes": [{"tag": "aggro", "w": 1.0}, {"tag": "midrange", "w": 0.25}],
         "printed_mv": 0,
         "effective_mv_typical": 0.0,
-        "cost_modifiers": ["reduce_per_instant_sorcery_in_gy", "..."],
-        "needs_tags": ["instant", "sorcery", "self_mill", "..."],
-        "provides_tags": ["creature", "flash", "..."],
-        "synergy_keywords": ["graveyard", "spells"],
-        "anti_synergy": ["few_instants_sorceries"],
+        "cost_modifiers": ["reduce_per_instant_sorcery_in_gy"],
+        "provides": [{"tag": "cheap_creature", "w": 1.0}, {"tag": "spot_removal", "w": 0.7}],
+        "needs": [{"tag": "need_combat", "w": 0.4}],
+        "synergy": [{"tag": "combat_tricks", "w": 0.5}],
+        "anti": [{"tag": "anti_few_instants_sorceries", "w": 0.6}],
         "mana_colors": ["U"],
         "curve_impact": "counts_as_cheap_if_gy_setup",
         "notes_ru": "кратко по-русски",
         "synergy_with_hints": ["tag_or_role that pairs well"],
+        "ontology": ontology,
     }
     try:
         resp = await client.chat.completions.create(
@@ -266,12 +277,18 @@ async def analyze_card_intelligence(
                                 "printed_mv = CMC from mana_cost. "
                                 "effective_mv_typical = typical cast cost in a supporting deck "
                                 "(e.g. Eddymurk Crab often ~2 with instants/sorceries in GY). "
-                                "needs_tags = what the deck should provide. "
-                                "provides_tags = what this card gives."
+                                "needs = what the deck should provide (weighted). "
+                                "provides = what this card gives (weighted). "
+                                "Calibration: 1-drop 2/1 aggro+threat w≈0.95–1.0; "
+                                "combat pump aggro≈0.4–0.6 + provides combat_tricks; "
+                                "flexible removal midrange≈0.5 and control≈0.5; "
+                                "prefer interaction subtypes (spot_removal, sweeper, "
+                                "counterspell, bounce, discard) over bare removal. "
+                                "Max ~12–16 weighted tags total."
                             ),
                         },
                         ensure_ascii=False,
-                    )[:10000],
+                    )[:12000],
                 },
             ],
             max_tokens=max(800, settings.ai_max_tokens),
