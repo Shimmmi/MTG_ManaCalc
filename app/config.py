@@ -50,6 +50,42 @@ class Settings(BaseSettings):
     openai_api_key: str = Field(default="", alias="OPENAI_API_KEY")
     openai_model: str = Field(default="gpt-4o-mini", alias="OPENAI_MODEL")
 
+    # RouterAI (OpenAI-compatible). Prefer ROUTERAI_*; OPENAI_* kept as fallback.
+    routerai_api_key: str = Field(default="", alias="ROUTERAI_API_KEY")
+    routerai_base_url: str = Field(
+        default="https://routerai.ru/api/v1",
+        alias="ROUTERAI_BASE_URL",
+    )
+    routerai_default_model: str = Field(
+        default="openai/gpt-4o-mini",
+        alias="ROUTERAI_DEFAULT_MODEL",
+    )
+    routerai_models: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["openai/gpt-4o-mini"],
+        alias="ROUTERAI_MODELS",
+    )
+    routerai_reasoning_model: str = Field(
+        default="openai/gpt-4o",
+        alias="ROUTERAI_REASONING_MODEL",
+    )
+    routerai_reasoning_models: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["openai/gpt-4o"],
+        alias="ROUTERAI_REASONING_MODELS",
+    )
+    ai_max_tokens: int = Field(default=1200, alias="AI_MAX_TOKENS")
+    ai_user_daily_limit: int = Field(default=20, alias="AI_USER_DAILY_LIMIT")
+    card_analysis_concurrency: int = Field(default=1, alias="CARD_ANALYSIS_CONCURRENCY")
+    card_analysis_max_per_job: int = Field(default=400, alias="CARD_ANALYSIS_MAX_PER_JOB")
+
+    # Meta (Spicerack)
+    spicerack_base_url: str = Field(
+        default="https://api.spicerack.gg",
+        alias="SPICERACK_BASE_URL",
+    )
+    spicerack_api_key: str = Field(default="", alias="SPICERACK_API_KEY")
+    meta_sync_interval_hours: int = Field(default=12, alias="META_SYNC_INTERVAL_HOURS")
+    meta_lookback_days: int = Field(default=30, alias="META_LOOKBACK_DAYS")
+
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     log_json: bool = Field(default=False, alias="LOG_JSON")
 
@@ -69,9 +105,41 @@ class Settings(BaseSettings):
             return []
         return [int(part.strip()) for part in text.split(",") if part.strip()]
 
+    @field_validator("routerai_models", mode="before")
+    @classmethod
+    def parse_routerai_models(cls, value: object) -> list[str]:
+        if value is None or value == "":
+            return ["openai/gpt-4o-mini"]
+        if isinstance(value, list):
+            return [str(v).strip() for v in value if str(v).strip()]
+        text = str(value).strip()
+        if not text:
+            return ["openai/gpt-4o-mini"]
+        return [part.strip() for part in text.split(",") if part.strip()]
+
+    @field_validator("routerai_reasoning_models", mode="before")
+    @classmethod
+    def parse_routerai_reasoning_models(cls, value: object) -> list[str]:
+        if value is None or value == "":
+            return ["openai/gpt-4o"]
+        if isinstance(value, list):
+            return [str(v).strip() for v in value if str(v).strip()]
+        text = str(value).strip()
+        if not text:
+            return ["openai/gpt-4o"]
+        return [part.strip() for part in text.split(",") if part.strip()]
+
     @property
     def is_webhook(self) -> bool:
         return self.bot_mode == "webhook"
+
+    @property
+    def effective_ai_api_key(self) -> str:
+        return self.routerai_api_key or self.openai_api_key
+
+    @property
+    def effective_ai_model(self) -> str:
+        return self.routerai_default_model or self.openai_model
 
 
 @lru_cache

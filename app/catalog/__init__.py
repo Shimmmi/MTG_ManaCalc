@@ -73,23 +73,24 @@ def classify_land(data: dict[str, Any]) -> dict[str, Any]:
     if "snow" in type_line.lower():
         tags.append("snow")
 
-    utility_tags = {"manland", "removal", "tutor", "sac", "surveil", "scry", "bounce"}
-    # Utility = has relevant effect beyond tapping for mana
-    is_utility = bool(utility_tags & set(tags))
-    # Also: oracle has more than just "Add {X}" lines
-    mana_only = re.fullmatch(
-        r"(\s*(\([^\)]*\)\s*)?add \{[wubrgc]+\}(\.|$)\s*)+",
-        oracle.strip(),
-        flags=re.IGNORECASE,
-    )
-    if oracle and not mana_only and not is_basic and "Add {" in oracle:
-        # Has extra rules text
-        extra = re.sub(r"Add \{[WUBRGC]+\}\.?", "", oracle, flags=re.IGNORECASE).strip()
-        if len(extra) > 10:
-            is_utility = True
-            if "utility" not in tags:
-                tags.append("utility")
-    elif is_utility and "utility" not in tags:
+    # Hard utility: effects beyond mana-fixing cycle text (shock/check/temple/etc.)
+    hard_utility_tags = {"manland", "removal", "tutor", "bounce", "sac"}
+    color_produces = [c for c in produces if c in "WUBRG"]
+    is_fixing_dual = 2 <= len(color_produces) <= 3
+    is_utility = bool(hard_utility_tags & set(tags))
+    # Extra oracle → utility only for non-duals (mono utility, rainbow, etc.)
+    # 2–3c duals keep shock/pain/scry/surveil/gainland as fixing, not utility.
+    if not is_utility and not is_basic and not is_fixing_dual and oracle and "Add {" in oracle:
+        mana_only = re.fullmatch(
+            r"(\s*(\([^\)]*\)\s*)?add \{[wubrgc]+\}(\.|$)\s*)+",
+            oracle.strip(),
+            flags=re.IGNORECASE,
+        )
+        if not mana_only:
+            extra = re.sub(r"Add \{[WUBRGC]+\}\.?", "", oracle, flags=re.IGNORECASE).strip()
+            if len(extra) > 10:
+                is_utility = True
+    if is_utility and "utility" not in tags:
         tags.append("utility")
 
     return {
@@ -138,6 +139,12 @@ class LandCatalogService:
         result = await self.session.execute(select(LandCatalogEntry))
         return len(result.scalars().all())
 
+    async def all_legal(self) -> list[LandCatalogEntry]:
+        result = await self.session.execute(
+            select(LandCatalogEntry).where(LandCatalogEntry.legal_standard.is_(True))
+        )
+        return list(result.scalars().all())
+
     async def suggest_for_colors(
         self,
         colors: list[str],
@@ -145,22 +152,30 @@ class LandCatalogService:
         utility: bool | None = None,
         limit: int = 25,
     ) -> list[LandCatalogEntry]:
-        result = await self.session.execute(
-            select(LandCatalogEntry).where(LandCatalogEntry.legal_standard.is_(True))
-        )
-        rows = list(result.scalars().all())
+        rows = await self.all_legal()
         color_set = set(colors)
 
         def score(entry: LandCatalogEntry) -> tuple[int, str]:
             produces = set(entry.produces or [])
-            overlap = len(produces & color_set)
-            # Prefer duals that fix needed colors
-            dual_bonus = 2 if "dual" in (entry.tags or []) and overlap >= 2 else 0
-            util_bonus = 1 if entry.is_utility else 0
-            untapped = 0 if entry.enters_tapped else 1
+            colored = produces & set("WUBRG")
+            overlap = len(colored & color_set)
             if color_set and overlap == 0 and not entry.is_basic:
-                return (-1, entry.name)
-            return (overlap + dual_bonus + util_bonus + untapped, entry.name)
+                return (-100, entry.name)
+            # Prefer true duals matching identity; penalize rainbow / utility for fixing
+            dual_bonus = 0
+            if "dual" in (entry.tags or []) or len(colored) == 2:
+                if colored <= color_set and len(colored) == 2:
+                    dual_bonus = 8
+                elif overlap >= 2:
+                    dual_bonus = 4
+            rainbow_penalty = -12 if len(colored) >= 4 else 0
+            util_penalty = -6 if entry.is_utility else 0
+            basic_bonus = 3 if entry.is_basic and overlap == 1 else 0
+            untapped = 2 if not entry.enters_tapped else 0
+            return (
+                overlap + dual_bonus + rainbow_penalty + util_penalty + basic_bonus + untapped,
+                entry.name,
+            )
 
         filtered: list[LandCatalogEntry] = []
         for row in rows:
@@ -169,13 +184,12 @@ class LandCatalogService:
             if utility is False and row.is_utility:
                 continue
             produces = set(row.produces or [])
+            colored = produces & set("WUBRG")
             if color_set:
                 if row.is_basic:
-                    # Keep basics matching identity
-                    if produces and not (produces & color_set):
-                        # basics produce one color
+                    if colored and not (colored & color_set):
                         continue
-                elif not (produces & color_set) and "C" not in produces:
+                elif not (colored & color_set) and "C" not in produces:
                     continue
             filtered.append(row)
 

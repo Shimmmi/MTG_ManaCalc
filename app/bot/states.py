@@ -9,3 +9,11 @@ class AnalyzeStates(StatesGroup):
 
 class SimulateStates(StatesGroup):
     choosing_params = State()
+
+
+class BydStates(StatesGroup):
+    waiting_card = State()
+
+
+class AnalyzeCardStates(StatesGroup):
+    waiting_card = State()

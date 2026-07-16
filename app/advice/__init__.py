@@ -12,7 +12,6 @@ from app.simulation import SimResult
 
 log = get_logger(__name__)
 
-# Whitelist of hostnames we may fetch for meta context
 META_WHITELIST = {
     "www.mtggoldfish.com",
     "mtggoldfish.com",
@@ -37,7 +36,6 @@ async def fetch_meta_snippet(url: str, timeout: float = 10.0) -> str | None:
             resp = await client.get(url)
             resp.raise_for_status()
             text = resp.text
-            # Crude strip tags
             import re
 
             text = re.sub(r"<script[\s\S]*?</script>", " ", text, flags=re.I)
@@ -51,13 +49,12 @@ async def fetch_meta_snippet(url: str, timeout: float = 10.0) -> str | None:
 
 
 def build_local_advice(deck: Deck, report: AnalysisReport, sim: SimResult | None = None) -> str:
-    """Deterministic practical tips without LLM."""
     tips: list[str] = []
     colors = report.color_identity
     if len(colors) >= 3:
         tips.append(
-            "3+ colors: prioritize duals that produce your two heaviest pip colors; "
-            "avoid too many ETB-tapped sources in the first 4 turns."
+            "3+ colors: prioritize duals for heaviest pip colors; "
+            "limit ETB-tapped sources in the first 4 turns."
         )
     if report.land_count + 0.5 < report.karsten_lands:
         tips.append(
@@ -74,67 +71,20 @@ def build_local_advice(deck: Deck, report: AnalysisReport, sim: SimResult | None
     if sim:
         tips.append(sim.recommended_note)
     if report.archetype.value == "aggro":
-        tips.append("Aggro: prefer untapped duals; utility lands that come in tapped are costly.")
+        tips.append("Aggro: prefer untapped duals; utility taplands are costly.")
     elif report.archetype.value == "control":
-        tips.append("Control: utility lands (removal/manlands) are strong; slightly higher land count OK.")
+        tips.append("Control: utility lands OK; slightly higher land count OK.")
 
     lines = ["<b>Practical tips</b>"]
     if tips:
         lines.extend(f"• {t}" for t in tips[:8])
     else:
         lines.append("• Mana base looks balanced relative to curve.")
+    lines.append("")
+    lines.append(
+        "<i>Только локальные tips (без свободного AI) — модели устаревают по ротации Standard.</i>"
+    )
     return "\n".join(lines)
-
-
-async def generate_ai_advice(
-    settings: Settings,
-    deck: Deck,
-    report: AnalysisReport,
-    sim: SimResult | None = None,
-    meta_text: str | None = None,
-) -> str | None:
-    if not settings.enable_ai_advice:
-        return None
-    if not settings.openai_api_key:
-        log.warning("ai_advice_enabled_but_no_key")
-        return None
-    try:
-        from openai import AsyncOpenAI
-    except ImportError:
-        log.warning("openai_package_missing")
-        return None
-
-    client = AsyncOpenAI(api_key=settings.openai_api_key)
-    deck_summary = ", ".join(
-        f"{e.quantity} {e.card.name}" for e in deck.mainboard[:40]
-    )
-    prompt = (
-        "You are an experienced MTG Standard coach. Given this mana-base analysis, "
-        "give concise practical tips (sideboard mana considerations, land swaps). "
-        "Do not invent cards not legal in Standard. Max 8 bullet points.\n\n"
-        f"Deck: {deck_summary}\n"
-        f"Analysis: {report.to_dict()}\n"
-        f"Simulation: {sim.to_dict() if sim else 'n/a'}\n"
-        f"Meta context: {meta_text or 'n/a'}\n"
-    )
-    try:
-        resp = await client.chat.completions.create(
-            model=settings.openai_model,
-            messages=[
-                {"role": "system", "content": "MTG coach. Be concise. Disclaimer: not a substitute for local metagame knowledge."},
-                {"role": "user", "content": prompt},
-            ],
-            max_tokens=500,
-            temperature=0.4,
-        )
-        content = resp.choices[0].message.content or ""
-        return (
-            "<b>AI tips</b> <i>(experimental — verify legality)</i>\n"
-            + content
-        )
-    except Exception as exc:  # noqa: BLE001
-        log.warning("ai_advice_failed", error=str(exc))
-        return None
 
 
 async def build_advice(
@@ -143,12 +93,50 @@ async def build_advice(
     report: AnalysisReport,
     sim: SimResult | None = None,
     meta_url: str | None = None,
+    *,
+    model: str | None = None,
+    peer_staples: list[tuple[str, float]] | None = None,
+    allow_ai: bool = False,
+    card_whitelist: list[str] | None = None,
 ) -> str:
+    """Local tips by default. AI only if allow_ai + whitelist provided."""
     parts = [build_local_advice(deck, report, sim)]
-    meta_text = None
-    if meta_url:
-        meta_text = await fetch_meta_snippet(meta_url)
-    ai = await generate_ai_advice(settings, deck, report, sim, meta_text)
+    if not allow_ai:
+        return "\n".join(parts)
+
+    if not (settings.enable_ai_advice and settings.effective_ai_api_key):
+        return "\n".join(parts)
+
+    if not card_whitelist:
+        parts.append("")
+        parts.append("<i>AI пропущен: нет whitelist легальных карт.</i>")
+        return "\n".join(parts)
+
+    from app.ai.routerai import short_advice_whitelisted
+
+    deck_summary = ", ".join(
+        f"{e.quantity} {e.card.name}" for e in deck.mainboard[:40]
+    )
+    staples = ""
+    if peer_staples:
+        staples = "Peer land rates: " + ", ".join(
+            f"{n}={r:.0%}" for n, r in peer_staples[:12]
+        )
+    meta_text = await fetch_meta_snippet(meta_url) if meta_url else None
+    ctx = (
+        f"Deck: {deck_summary}\n"
+        f"Analysis: {report.to_dict()}\n"
+        f"Simulation: {sim.to_dict() if sim else 'n/a'}\n"
+        f"Meta snippet: {meta_text or 'n/a'}\n"
+        f"{staples}\n"
+        "Do NOT rely on memorized Standard. Only name cards from whitelist."
+    )
+    ai = await short_advice_whitelisted(
+        settings,
+        model=model,
+        prompt_context=ctx,
+        whitelist=card_whitelist,
+    )
     if ai:
         parts.append("")
         parts.append(ai)

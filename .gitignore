@@ -16,7 +16,8 @@ htmlcov/
 .env
 *.db
 *.sqlite3
-data/
+data/*
+!data/staple_priors.json
 
 # Virtualenv
 .venv/

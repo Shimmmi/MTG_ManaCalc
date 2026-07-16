@@ -14,6 +14,7 @@ from app.bot.telegram import build_bot
 from app.config import get_settings
 from app.db import create_engine, create_session_factory, init_db
 from app.logging_setup import get_logger, setup_logging
+from app.meta import maybe_sync_meta_background
 from app.scryfall import ScryfallClient
 
 log = get_logger(__name__)
@@ -96,6 +97,18 @@ async def run() -> None:
 
     async def _startup() -> None:
         await on_startup(bot, settings, scryfall)
+        # Fire-and-forget meta sync if stale (single-flight inside)
+        asyncio.create_task(
+            maybe_sync_meta_background(session_factory, settings),
+            name="meta_sync_startup",
+        )
+
+        async def _periodic_meta() -> None:
+            while True:
+                await asyncio.sleep(max(3600, settings.meta_sync_interval_hours * 1800))
+                await maybe_sync_meta_background(session_factory, settings)
+
+        asyncio.create_task(_periodic_meta(), name="meta_sync_periodic")
 
     async def _shutdown() -> None:
         await on_shutdown(bot, settings, scryfall)

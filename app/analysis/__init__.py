@@ -45,6 +45,7 @@ class AnalysisReport:
     legality_warnings: list[str] = field(default_factory=list)
     unresolved: list[str] = field(default_factory=list)
     gaps: list[str] = field(default_factory=list)
+    board_notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -69,6 +70,7 @@ class AnalysisReport:
             "legality_warnings": self.legality_warnings,
             "unresolved": self.unresolved,
             "gaps": self.gaps,
+            "board_notes": self.board_notes,
         }
 
 
@@ -229,6 +231,18 @@ def analyze_deck(deck: Deck) -> AnalysisReport:
     suggested = karsten_land_count(avg_mv, cheap_draw, cheap_ramp, mdfc_count=mdfc)
 
     gaps: list[str] = []
+    board_notes: list[str] = []
+    if deck.main_size == 60 and deck.side_size == 15:
+        board_notes.append("Main 60 + Sideboard 15 — разделение OK")
+    elif deck.main_size == 75 and deck.side_size == 0:
+        warnings.append(
+            "75 карт в main без sideboard — укажите Sideboard или пустую строку "
+            "между main и SB (анализ считает весь main)."
+        )
+    elif deck.main_size == 60 and 0 < deck.side_size != 15:
+        board_notes.append(
+            f"Main 60 + Sideboard {deck.side_size} (для Standard обычно 15)"
+        )
     if deck.main_size < 60:
         warnings.append(f"Mainboard has {deck.main_size} cards (Standard expects 60+).")
     if deck.side_size > 15:
@@ -282,6 +296,7 @@ def analyze_deck(deck: Deck) -> AnalysisReport:
         legality_warnings=warnings,
         unresolved=list(deck.unresolved),
         gaps=gaps,
+        board_notes=board_notes,
     )
 
 
@@ -291,9 +306,13 @@ def format_analysis_message(deck: Deck, report: AnalysisReport) -> str:
     share = ", ".join(f"{c} {p}%" for c, p in report.color_pip_share.items()) or "—"
     colors = "".join(report.color_identity) or "C"
 
+    size_line = f"Size: <b>{report.deck_size}</b> main (+{report.sideboard_size} SB) · Colors: {colors}"
+    if report.deck_size == 60 and report.sideboard_size == 15:
+        size_line += " · <b>60+15 OK</b>"
+
     lines = [
         f"<b>Deck analysis</b> ({deck.format_name.value.title()})",
-        f"Size: {report.deck_size} (+{report.sideboard_size} SB) · Colors: {colors}",
+        size_line,
         f"Archetype (auto): <b>{report.archetype.value}</b>",
         f"Lands: <b>{report.land_count}</b> · Nonlands: {report.nonland_count}",
         f"Avg MV: <b>{report.avg_mv}</b> · Karsten lands ≈ <b>{report.karsten_lands}</b>",
@@ -301,8 +320,16 @@ def format_analysis_message(deck: Deck, report: AnalysisReport) -> str:
         f"Pips: {pips}",
         f"Pip share: {share}",
     ]
+    if report.board_notes:
+        lines.append("")
+        lines.append("<b>Main / Sideboard</b>")
+        lines.extend(f"• {n}" for n in report.board_notes[:5])
     if report.nonland_mana_sources:
         lines.append(f"Non-land mana sources: {report.nonland_mana_sources}")
+    lines.append("")
+    from app.analysis.mana_sources import analyze_mana_sources, format_mana_sources_brief
+
+    lines.append(format_mana_sources_brief(analyze_mana_sources(deck)))
     if report.gaps:
         lines.append("")
         lines.append("<b>Gaps</b>")
@@ -315,7 +342,7 @@ def format_analysis_message(deck: Deck, report: AnalysisReport) -> str:
         lines.append("")
         lines.append("<b>Unresolved</b>: " + ", ".join(report.unresolved[:15]))
     lines.append("")
-    lines.append("Next: /simulate · /lands")
+    lines.append("Next: /simulate · /adjust · /byd · /export")
     return "\n".join(lines)
 
 
@@ -332,4 +359,11 @@ async def resolve_and_analyze(
     if parsed.errors:
         deck.unresolved.extend(parsed.errors)
     report = analyze_deck(deck)
+    # Prefer parser notes if analyze didn't already add the same confirmation
+    for note in parsed.notes:
+        if note not in report.board_notes and note not in report.legality_warnings:
+            if "75 карт" in note or "без sideboard" in note:
+                report.legality_warnings.append(note)
+            else:
+                report.board_notes.append(note)
     return deck, report

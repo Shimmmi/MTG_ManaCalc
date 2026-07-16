@@ -6,10 +6,13 @@ Telegram bot for Magic: The Gathering mana base analysis (Standard format).
 
 - Decklist ingest (text, Arena/MTGO, txt/docx/pdf/rtf)
 - Card resolution via Scryfall
-- Mana curve, pip analysis, color percentages
-- Standard-legal lands & utility lands catalog
-- Monte Carlo land-drop / castability simulation (Frank Karsten methodology)
-- Optional AI sideboard tips (feature-flagged)
+- Mana curve, pip analysis, mana-source density
+- Surgical mana-base adjust (`/adjust`) + optional full rewrite
+- Card intelligence DB (high-reasoning per set) + `/byd` deck builder
+- Meta land rates via Spicerack (paper Standard) + curated staple priors
+- Monte Carlo land-drop / castability simulation
+- MTG Arena export (`/export`)
+- Optional RouterAI narration (whitelist-validated; not after raw upload)
 
 ## Quick start
 
@@ -35,12 +38,19 @@ docker compose up --build
 
 ## Commands
 
+Пользовательская инструкция (RU): [`docs/USER_GUIDE.ru.md`](docs/USER_GUIDE.ru.md)
+
 | Command | Description |
 |---------|-------------|
 | `/start` | Welcome & help |
 | `/analyze` | Upload or paste a decklist |
 | `/simulate` | Run mana simulation on last analyzed deck |
-| `/lands` | Suggest Standard lands for your colors |
+| `/adjust` | Surgical mana-base correction (+ rewrite / AI) |
+| `/byd` | Build deck around a card (needs card intelligence) |
+| `/lands` | Fill missing lands / quick plan |
+| `/export` | Export MTG Arena decklist |
+| `/advice` | Local tips only (no free-form AI) |
+| `/analyze_card` | High-reasoning single-card analysis → DB |
 | `/privacy` | Privacy & Fan Content Policy |
 | `/delete_my_data` | Delete stored user data |
 | `/help` | Help |
@@ -61,4 +71,4 @@ Do not set both; base URL wins.
 
 ## License / compliance
 
-Card data via [Scryfall](https://scryfall.com). Subject to Wizards of the Coast Fan Content Policy and Scryfall API terms. Not affiliated with Wizards or Scryfall.
+Card data via [Scryfall](https://scryfall.com). Metagame land rates via [Spicerack](https://spicerack.gg) public decklists (paper Standard). Subject to Wizards of the Coast Fan Content Policy and Scryfall API terms. Not affiliated with Wizards, Scryfall, or Spicerack.

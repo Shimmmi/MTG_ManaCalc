@@ -229,4 +229,5 @@ class ParsedLine:
 class ParsedDeck:
     lines: list[ParsedLine] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
     source_format: str = "text"

@@ -4,6 +4,7 @@ import asyncio
 from typing import Any
 
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
@@ -15,9 +16,17 @@ from app.analysis import (
     format_analysis_message,
     resolve_and_analyze,
 )
-from app.bot.keyboards import archetype_keyboard, main_menu, simulate_keyboard
-from app.bot.states import AnalyzeStates
-from app.catalog import LandCatalogService, format_lands_message
+from app.bot.keyboards import (
+    adjust_keyboard,
+    archetype_keyboard,
+    main_menu,
+    model_picker_keyboard,
+    reasoning_model_keyboard,
+    set_picker_keyboard,
+    simulate_keyboard,
+)
+from app.bot.states import AnalyzeStates, BydStates, AnalyzeCardStates
+from app.catalog import LandCatalogService
 from app.config import Settings
 from app.db import repo
 from app.domain import Archetype, Deck, FormatName
@@ -30,27 +39,42 @@ log = get_logger(__name__)
 router = Router(name="main")
 
 HELP_TEXT = """\
-<b>ManaCalc</b> — Standard mana base helper
+<b>ManaCalc</b> — mana base + сборка колоды (Standard)
 
-Commands:
-/analyze — paste a decklist or upload .txt/.docx/.pdf/.rtf
-/simulate — Monte Carlo land drops & castability
-/lands — Standard lands for your colors
-/advice — practical tips (AI if enabled)
-/privacy — privacy & fan content policy
-/delete_my_data — wipe your stored decks
-/help — this message
+<b>Сценарий:</b>
+1. /analyze — деклист
+2. /simulate — стабильность маны
+3. /adjust — правки земель
+4. /byd — собрать колоду вокруг карты
+5. /export — Arena
 
-Format v1: <b>Standard only</b>.
+<b>Команды</b>
+/analyze — загрузить колоду
+/simulate — land drop / cast on curve
+/adjust — хирургия манабазы
+/byd — build your deck вокруг карты
+/lands — добрать земли
+/export — Arena
+/advice — локальные tips (без свободного AI)
+/analyze_card — AI-разбор одной карты → БД
+/help · /privacy · /delete_my_data
+
+<b>Админ</b>
+/sync_cards · /sync_lands · /sync_meta · /analyze_set
+
+<b>Важно</b>
+• После /analyze AI не предлагается (ротация)
+• Card intel + /byd опираются на каталог legal:standard
+• Meta — Spicerack paper, не Arena ladder
 """
 
 PRIVACY_TEXT = """\
-<b>Privacy</b>
-We store your Telegram user id and the last deck you analyzed (to power /simulate).
-Use /delete_my_data to remove it.
+<b>Конфиденциальность</b>
+Храним Telegram user id, последнюю колоду и card intelligence (анализы карт).
+Удалить колоду/профиль: /delete_my_data
 
-Card data via Scryfall. Not affiliated with Wizards of the Coast or Scryfall.
-Subject to Wizards Fan Content Policy and Scryfall API terms.
+Карты — Scryfall. Meta — Spicerack.
+Не связаны с Wizards of the Coast.
 """
 
 
@@ -77,7 +101,7 @@ async def cmd_start(message: Message, **data: Any) -> None:
         async with session_factory() as session:
             await repo.upsert_user(session, message.from_user.id)
     await message.answer(
-        "Welcome to <b>ManaCalc</b> — MTG Standard mana base analysis.\n\n" + HELP_TEXT,
+        "Добро пожаловать в <b>ManaCalc</b>.\n\n" + HELP_TEXT,
         reply_markup=main_menu(),
     )
 
@@ -167,7 +191,6 @@ async def _process_parsed(
     await message.answer(f"Resolving {len(parsed.lines)} lines via Scryfall…")
     session_factory = _session_factory(data)
     scryfall = _scryfall(data)
-    settings = _settings(data)
 
     async with session_factory() as session:
         resolver = CardResolver(session, scryfall)
@@ -197,14 +220,39 @@ async def _process_parsed(
         last_deck=deck.to_serializable(),
         last_analysis=report.to_dict(),
     )
+    analysis_text = format_analysis_message(deck, report)
+    # Enrich with effective MV from card intelligence when available
+    try:
+        from app.intelligence import get_intelligence
+
+        async with session_factory() as session:
+            notes: list[str] = []
+            for e in deck.nonland_entries()[:20]:
+                if not e.card.oracle_id:
+                    continue
+                intel = await get_intelligence(session, e.card.oracle_id)
+                if not intel or intel.stale:
+                    continue
+                if abs(intel.effective_mv_typical - intel.printed_mv) >= 1.5:
+                    notes.append(
+                        f"{e.card.name}: effective MV ≈ {intel.effective_mv_typical:.1f} "
+                        f"(printed {intel.printed_mv:.0f})"
+                    )
+            if notes:
+                analysis_text += "\n\n<b>Effective MV (card intel)</b>\n"
+                analysis_text += "\n".join(f"• {n}" for n in notes[:6])
+    except Exception:  # noqa: BLE001
+        pass
+
     await message.answer(
-        format_analysis_message(deck, report),
+        analysis_text,
         reply_markup=archetype_keyboard(),
     )
-
-    # Local advice snippet
-    advice = await build_advice(settings, deck, report)
-    await message.answer(advice)
+    await message.answer(
+        "Дальше: /simulate · /adjust · /byd · /export\n"
+        "<i>AI-советы после загрузки отключены (модели устаревают по ротации). "
+        "Используйте /adjust или /byd на базе каталога Standard.</i>"
+    )
 
 
 @router.callback_query(F.data.startswith("arch:"))
@@ -246,89 +294,433 @@ async def on_archetype(callback: CallbackQuery, state: FSMContext, **data: Any) 
 async def cmd_simulate(message: Message, state: FSMContext, **data: Any) -> None:
     deck = await _load_deck(message, state, data)
     if not deck:
-        await message.answer("No deck saved. Run /analyze first.")
+        await message.answer("Сначала выполните /analyze — нет сохранённой колоды.")
         return
     await message.answer(
-        f"Simulate mana for <b>{deck.main_size}</b> cards. Choose parameters:",
+        f"Симуляция маны для колоды на <b>{deck.main_size}</b> карт.\n"
+        "<b>OTP</b> — ход первым (без добора на T1).\n"
+        "<b>OTD</b> — ход вторым (с добором на T1).\n"
+        "Выберите параметры:",
         reply_markup=simulate_keyboard(),
     )
 
 
 @router.callback_query(F.data.startswith("sim:"))
 async def on_sim(callback: CallbackQuery, state: FSMContext, **data: Any) -> None:
+    # Answer immediately so Telegram spinner clears even if polling was delayed.
+    try:
+        await callback.answer()
+    except TelegramBadRequest as exc:
+        log.warning("callback_answer_failed", error=str(exc))
+
     parts = (callback.data or "").split(":")
     # sim:otp:5000
     if len(parts) != 3:
-        await callback.answer("Bad params")
+        if callback.message:
+            await callback.message.answer("Некорректные параметры симуляции.")
         return
     _, side, runs_s = parts
     settings = _settings(data)
     try:
         runs = int(runs_s)
     except ValueError:
-        await callback.answer("Bad run count")
+        if callback.message:
+            await callback.message.answer("Некорректное число прогонов.")
         return
     runs = max(100, min(runs, settings.sim_max_runs))
     otp = side == "otp"
+    side_label = "OTP (ход первым)" if otp else "OTD (ход вторым)"
 
-    deck = await _load_deck_from_callback(callback, state, data)
-    if not deck:
-        await callback.answer("Analyze a deck first.", show_alert=True)
+    if not callback.message:
         return
 
-    await callback.answer()
-    status = await callback.message.answer(  # type: ignore[union-attr]
-        f"Running {runs} simulations ({'OTP' if otp else 'OTD'})…"
-    )
-
-    fsm_data = await state.get_data()
-    analysis = fsm_data.get("last_analysis") or {}
-    karsten = analysis.get("karsten_lands")
-    if karsten is None and callback.from_user:
-        session_factory = _session_factory(data)
-        async with session_factory() as session:
-            stored = await repo.get_latest_deck(session, callback.from_user.id)
-            if stored and stored.analysis_json:
-                karsten = stored.analysis_json.get("karsten_lands")
-
-    cfg = SimConfig(runs=runs, on_the_play=otp, seed=None)
-    sem = _sim_sem(data)
-
-    async with sem:
-        result = await asyncio.to_thread(run_simulation, deck, cfg, karsten)
-
-    await state.update_data(last_sim=result.to_dict())
     try:
-        await status.edit_text(format_sim_message(result))
-    except Exception:  # noqa: BLE001
-        await callback.message.answer(format_sim_message(result))  # type: ignore[union-attr]
+        deck = await _load_deck_from_callback(callback, state, data)
+        if not deck:
+            await callback.message.answer("Сначала выполните /analyze — нет сохранённой колоды.")
+            return
+
+        status = await callback.message.answer(
+            f"Запускаю <b>{runs}</b> симуляций ({side_label})…"
+        )
+
+        fsm_data = await state.get_data()
+        analysis = fsm_data.get("last_analysis") or {}
+        karsten = analysis.get("karsten_lands")
+        if karsten is None and callback.from_user:
+            session_factory = _session_factory(data)
+            async with session_factory() as session:
+                stored = await repo.get_latest_deck(session, callback.from_user.id)
+                if stored and stored.analysis_json:
+                    karsten = stored.analysis_json.get("karsten_lands")
+
+        cfg = SimConfig(runs=runs, on_the_play=otp, seed=None)
+        sem = _sim_sem(data)
+
+        async with sem:
+            result = await asyncio.to_thread(run_simulation, deck, cfg, karsten)
+
+        await state.update_data(last_sim=result.to_dict())
+        text = format_sim_message(result)
+        try:
+            await status.edit_text(text)
+        except TelegramBadRequest:
+            await callback.message.answer(text)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("simulate_failed", error=str(exc))
+        await callback.message.answer(f"Симуляция не удалась: {exc}")
 
 
 @router.message(Command("lands"))
 async def cmd_lands(message: Message, state: FSMContext, **data: Any) -> None:
     deck = await _load_deck(message, state, data)
-    colors: list[str] = []
-    if deck:
-        from app.analysis import analyze_deck
+    if not deck:
+        await message.answer("Сначала выполните /analyze.")
+        return
 
-        report = analyze_deck(deck)
-        colors = report.color_identity
+    from app.catalog.manabase import build_manabase, format_manabase_messages
+    from app.meta import land_rates_for_colors
 
+    report = analyze_deck(deck)
     session_factory = _session_factory(data)
     scryfall = _scryfall(data)
     async with session_factory() as session:
-        catalog = LandCatalogService(session, scryfall)
-        n = await catalog.count()
+        catalog_svc = LandCatalogService(session, scryfall)
+        n = await catalog_svc.count()
         if n == 0:
-            await message.answer("Land catalog empty — syncing from Scryfall (may take a minute)…")
+            await message.answer(
+                "Каталог земель пуст — синхронизация со Scryfall (может занять минуту)…"
+            )
             try:
-                n = await catalog.sync_standard_lands()
+                n = await catalog_svc.sync_standard_lands()
             except Exception as exc:  # noqa: BLE001
                 await message.answer(f"Sync failed: {exc}")
                 return
             await message.answer(f"Synced {n} Standard lands.")
-        entries = await catalog.suggest_for_colors(colors, limit=30)
-    await message.answer(format_lands_message(entries, colors))
+        catalog = await catalog_svc.all_legal()
+        wl = {e.name.split("//")[0].strip() for e in catalog}
+        meta_rates = await land_rates_for_colors(
+            session, report.color_identity, land_whitelist=wl
+        )
+
+    plan = build_manabase(deck, report, catalog, meta_rates=meta_rates)
+    for chunk in format_manabase_messages(deck, plan):
+        await message.answer(chunk)
+
+
+@router.message(Command("adjust"))
+async def cmd_adjust(message: Message, state: FSMContext, **data: Any) -> None:
+    settings = _settings(data)
+    deck = await _load_deck(message, state, data)
+    if not deck:
+        await message.answer("Сначала выполните /analyze.")
+        return
+
+    from app.analysis.mana_sources import analyze_mana_sources, format_mana_sources_full
+    from app.catalog.manabase import (
+        format_decklist_from_diff,
+        format_diff_message,
+        surgical_adjust,
+    )
+    from app.meta import land_rates_for_colors
+
+    report = analyze_deck(deck)
+    session_factory = _session_factory(data)
+    scryfall = _scryfall(data)
+    async with session_factory() as session:
+        catalog_svc = LandCatalogService(session, scryfall)
+        if await catalog_svc.count() == 0:
+            await message.answer("Синхронизация каталога земель…")
+            try:
+                await catalog_svc.sync_standard_lands()
+            except Exception as exc:  # noqa: BLE001
+                await message.answer(f"Sync failed: {exc}")
+                return
+        catalog = await catalog_svc.all_legal()
+        wl = {e.name.split("//")[0].strip() for e in catalog}
+        meta_rates = await land_rates_for_colors(
+            session, report.color_identity, land_whitelist=wl
+        )
+
+    sources = analyze_mana_sources(deck)
+    diff = surgical_adjust(deck, report, catalog, meta_rates=meta_rates)
+    await state.update_data(
+        last_diff=diff.to_dict(),
+        last_adjust_deck=deck.to_serializable(),
+        candidate_whitelist=diff.candidate_whitelist,
+    )
+
+    await message.answer(format_mana_sources_full(sources))
+    deck_text = format_decklist_from_diff(deck, diff)
+    text = (
+        format_diff_message(diff)
+        + f"\n\n<b>Предложенный деклист</b>\n<pre>"
+        + deck_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        + "</pre>"
+    )
+    # Split if too long
+    if len(text) > 4000:
+        await message.answer(format_diff_message(diff))
+        await message.answer(
+            f"<b>Предложенный деклист</b>\n<pre>"
+            + deck_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            + "</pre>",
+            reply_markup=adjust_keyboard(ai_enabled=settings.enable_ai_advice),
+        )
+    else:
+        await message.answer(
+            text,
+            reply_markup=adjust_keyboard(ai_enabled=settings.enable_ai_advice),
+        )
+
+
+@router.callback_query(F.data.startswith("adj:"))
+async def on_adjust_cb(callback: CallbackQuery, state: FSMContext, **data: Any) -> None:
+    try:
+        await callback.answer()
+    except TelegramBadRequest:
+        pass
+    if not callback.message:
+        return
+    action = (callback.data or "").split(":", 1)[-1]
+    settings = _settings(data)
+    fsm = await state.get_data()
+
+    if action == "model":
+        models = settings.routerai_models or [settings.effective_ai_model]
+        await state.update_data(model_choices=models)
+        await callback.message.answer(
+            "Выберите модель RouterAI:",
+            reply_markup=model_picker_keyboard(models),
+        )
+        return
+
+    if action == "back":
+        await callback.message.answer(
+            "Действия:",
+            reply_markup=adjust_keyboard(ai_enabled=settings.enable_ai_advice),
+        )
+        return
+
+    deck = await _load_deck_from_callback(callback, state, data)
+    if not deck:
+        await callback.message.answer("Сначала /analyze.")
+        return
+
+    if action == "apply":
+        from app.catalog.manabase import ManabaseDiff, apply_diff_to_deck
+
+        raw = fsm.get("last_diff")
+        if not raw:
+            await callback.message.answer("Нет diff — снова /adjust.")
+            return
+        diff = ManabaseDiff(
+            keeps=[tuple(x) for x in raw.get("keeps", [])],  # type: ignore[misc]
+            cuts=[tuple(x) for x in raw.get("cuts", [])],  # type: ignore[misc]
+            adds=[tuple(x) for x in raw.get("adds", [])],  # type: ignore[misc]
+            target_lands=raw.get("target_lands", 0),
+            karsten_lands=raw.get("karsten_lands", 0),
+            notes=list(raw.get("notes") or []),
+            resulting_lands=[tuple(x) for x in raw.get("resulting_lands", [])],  # type: ignore[misc]
+            candidate_whitelist=list(raw.get("candidate_whitelist") or []),
+        )
+        adjusted = apply_diff_to_deck(deck, diff)
+        await state.update_data(
+            last_deck=adjusted.to_serializable(),
+            last_adjusted_deck=adjusted.to_serializable(),
+        )
+        if callback.from_user:
+            session_factory = _session_factory(data)
+            async with session_factory() as session:
+                await repo.save_deck(
+                    session,
+                    callback.from_user.id,
+                    raw_text="",
+                    deck_json=adjusted.to_serializable(),
+                    analysis_json=analyze_deck(adjusted).to_dict(),
+                    format_name=adjusted.format_name.value,
+                    archetype=adjusted.archetype.value,
+                )
+        await callback.message.answer(
+            f"Применено. Main ≈ {adjusted.main_size}. Можно /simulate или /export."
+        )
+        return
+
+    if action == "rewrite":
+        from app.catalog.manabase import format_manabase_messages, rewrite_manabase
+        from app.meta import land_rates_for_colors
+
+        report = analyze_deck(deck)
+        session_factory = _session_factory(data)
+        scryfall = _scryfall(data)
+        async with session_factory() as session:
+            catalog_svc = LandCatalogService(session, scryfall)
+            catalog = await catalog_svc.all_legal()
+            wl = {e.name.split("//")[0].strip() for e in catalog}
+            meta_rates = await land_rates_for_colors(
+                session, report.color_identity, land_whitelist=wl
+            )
+        plan = rewrite_manabase(deck, report, catalog, meta_rates=meta_rates)
+        await state.update_data(last_plan=plan.picks, last_plan_mode="rewrite")
+        for chunk in format_manabase_messages(deck, plan):
+            await callback.message.answer(chunk)
+        # Build adjusted deck from rewrite
+        from app.catalog.manabase import ManabaseDiff, apply_diff_to_deck
+
+        diff = ManabaseDiff(
+            resulting_lands=list(plan.picks),
+            target_lands=plan.target_lands,
+            karsten_lands=plan.karsten_lands,
+            notes=plan.notes,
+            candidate_whitelist=list(wl),
+            adds=list(plan.picks),
+        )
+        adjusted = apply_diff_to_deck(deck, diff)
+        await state.update_data(
+            last_adjusted_deck=adjusted.to_serializable(),
+            last_diff=diff.to_dict(),
+        )
+        await callback.message.answer(
+            "Rewrite готов. Нажмите «Применить», чтобы сохранить, или /export.",
+            reply_markup=adjust_keyboard(ai_enabled=settings.enable_ai_advice),
+        )
+        return
+
+    if action == "export":
+        await _send_arena_export(callback.message, state, data, prefer_adjusted=True)
+        return
+
+    if action == "ai":
+        await _run_adjust_ai(callback.message, state, data, deck)
+        return
+
+
+@router.callback_query(F.data.startswith("model:"))
+async def on_model_pick(callback: CallbackQuery, state: FSMContext, **data: Any) -> None:
+    try:
+        await callback.answer()
+    except TelegramBadRequest:
+        pass
+    settings = _settings(data)
+    fsm = await state.get_data()
+    models = fsm.get("model_choices") or settings.routerai_models
+    try:
+        idx = int((callback.data or "").split(":")[-1])
+        model = models[idx]
+    except (ValueError, IndexError, TypeError):
+        if callback.message:
+            await callback.message.answer("Некорректная модель.")
+        return
+    await state.update_data(preferred_model=model)
+    if callback.message:
+        await callback.message.answer(
+            f"Модель: <code>{model}</code>",
+            reply_markup=adjust_keyboard(ai_enabled=settings.enable_ai_advice),
+        )
+
+
+async def _run_adjust_ai(
+    message: Message,
+    state: FSMContext,
+    data: dict[str, Any],
+    deck: Deck,
+) -> None:
+    settings = _settings(data)
+    if not settings.enable_ai_advice:
+        await message.answer("AI выключен (ENABLE_AI_ADVICE).")
+        return
+    if not message.from_user:
+        return
+    session_factory = _session_factory(data)
+    async with session_factory() as session:
+        from app.ai.routerai import check_and_increment_usage, narrate_adjust
+
+        ok = await check_and_increment_usage(
+            session, message.from_user.id, settings.ai_user_daily_limit
+        )
+        if not ok:
+            await message.answer("Дневной лимит AI исчерпан.")
+            return
+
+    fsm = await state.get_data()
+    report = analyze_deck(deck)
+    from app.analysis.mana_sources import analyze_mana_sources
+
+    sources = analyze_mana_sources(deck)
+    whitelist = list(fsm.get("candidate_whitelist") or [])
+    model = fsm.get("preferred_model")
+    status = await message.answer("Генерирую AI-разбор…")
+    text, swaps, rejected = await narrate_adjust(
+        settings,
+        model=model,
+        context={
+            "analysis": report.to_dict(),
+            "mana_sources": sources.to_dict(),
+            "diff": fsm.get("last_diff"),
+            "archetype": report.archetype.value,
+        },
+        whitelist=whitelist,
+    )
+    if not text:
+        await status.edit_text("AI недоступен — используйте детерминированный diff выше.")
+        return
+    if swaps:
+        text += "\n\n<b>AI swaps (validated)</b>\n"
+        text += "\n".join(
+            f"• −{s.get('cut') or '—'} → +{s.get('qty')} {s.get('add')}" for s in swaps[:8]
+        )
+    try:
+        await status.edit_text(text[:4000])
+    except TelegramBadRequest:
+        await message.answer(text[:4000])
+
+
+@router.message(Command("export"))
+async def cmd_export(message: Message, state: FSMContext, **data: Any) -> None:
+    await _send_arena_export(message, state, data, prefer_adjusted=True)
+
+
+async def _send_arena_export(
+    message: Message,
+    state: FSMContext,
+    data: dict[str, Any],
+    *,
+    prefer_adjusted: bool,
+) -> None:
+    from aiogram.types import BufferedInputFile
+
+    from app.export.arena import build_arena_export
+
+    fsm = await state.get_data()
+    deck = None
+    if prefer_adjusted and fsm.get("last_adjusted_deck"):
+        deck = Deck.from_serializable(fsm["last_adjusted_deck"])
+    if deck is None:
+        if fsm.get("last_deck"):
+            deck = Deck.from_serializable(fsm["last_deck"])
+    if deck is None and message.from_user:
+        session_factory = _session_factory(data)
+        async with session_factory() as session:
+            stored = await repo.get_latest_deck(session, message.from_user.id)
+            if stored and stored.deck_json:
+                deck = Deck.from_serializable(stored.deck_json)
+    if not deck:
+        await message.answer("Нет колоды. Сначала /analyze.")
+        return
+
+    scryfall = _scryfall(data)
+    text = await build_arena_export(deck, scryfall)
+    if len(text) < 3500:
+        await message.answer(
+            "<b>MTG Arena</b>\n<pre>"
+            + text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            + "</pre>"
+        )
+    else:
+        await message.answer_document(
+            BufferedInputFile(text.encode("utf-8"), filename="deck_arena.txt"),
+            caption="MTG Arena decklist",
+        )
 
 
 @router.message(Command("advice"))
@@ -357,7 +749,8 @@ async def cmd_advice(message: Message, state: FSMContext, **data: Any) -> None:
             karsten_lands=d.get("karsten_lands"),
             current_lands=d.get("current_lands", 0),
         )
-    text = await build_advice(settings, deck, report, sim)
+    # Local-only by default (no free-form AI inventing rotated cards)
+    text = await build_advice(settings, deck, report, sim, allow_ai=False)
     await message.answer(text)
 
 
@@ -374,6 +767,339 @@ async def cmd_sync_lands(message: Message, **data: Any) -> None:
         catalog = LandCatalogService(session, scryfall)
         n = await catalog.sync_standard_lands()
     await message.answer(f"Done. {n} lands in catalog.")
+
+
+@router.message(Command("sync_cards"))
+async def cmd_sync_cards(message: Message, **data: Any) -> None:
+    settings = _settings(data)
+    if not message.from_user or message.from_user.id not in settings.admin_ids:
+        await message.answer("Admin only.")
+        return
+    from app.catalog.standard_cards import StandardCatalogService
+    from app.intelligence import mark_stale_outside_catalog
+
+    session_factory = _session_factory(data)
+    scryfall = _scryfall(data)
+    await message.answer("Syncing legal:standard cards from Scryfall (может занять минуту)…")
+    async with session_factory() as session:
+        svc = StandardCatalogService(session, scryfall)
+        try:
+            snap = await svc.sync_standard_cards()
+            stale = await mark_stale_outside_catalog(session)
+        except Exception as exc:  # noqa: BLE001
+            await message.answer(f"Sync failed: {exc}")
+            return
+    await message.answer(
+        f"Standard catalog: <b>{snap.card_count}</b> cards "
+        f"(snapshot #{snap.id}). Stale intel marked: {stale}."
+    )
+
+
+@router.message(Command("sync_meta"))
+async def cmd_sync_meta(message: Message, **data: Any) -> None:
+    settings = _settings(data)
+    if not message.from_user or message.from_user.id not in settings.admin_ids:
+        await message.answer("Admin only.")
+        return
+    from app.meta import sync_meta
+
+    await message.answer("Syncing Standard meta from Spicerack…")
+    session_factory = _session_factory(data)
+    try:
+        async with session_factory() as session:
+            snap = await sync_meta(
+                session, settings, locked_by=f"admin:{message.from_user.id}"
+            )
+        await message.answer(
+            f"Meta sync {snap.status}: {snap.num_decks} decks "
+            f"(lookback {snap.lookback_days}d)."
+        )
+    except Exception as exc:  # noqa: BLE001
+        await message.answer(f"Meta sync failed: {exc}")
+
+
+@router.message(Command("analyze_set"))
+async def cmd_analyze_set(message: Message, state: FSMContext, **data: Any) -> None:
+    settings = _settings(data)
+    if not message.from_user or message.from_user.id not in settings.admin_ids:
+        await message.answer("Admin only.")
+        return
+    from app.catalog.standard_cards import StandardCatalogService
+
+    session_factory = _session_factory(data)
+    scryfall = _scryfall(data)
+    async with session_factory() as session:
+        svc = StandardCatalogService(session, scryfall)
+        if await svc.count() == 0:
+            await message.answer("Каталог пуст — сначала /sync_cards.")
+            return
+        codes = await svc.set_codes()
+    if not codes:
+        await message.answer("Нет set codes в каталоге. /sync_cards.")
+        return
+    models = settings.routerai_reasoning_models or [settings.routerai_reasoning_model]
+    await state.update_data(aset_models=models)
+    await message.answer(
+        "Выберите сет для high-reasoning анализа карт:",
+        reply_markup=set_picker_keyboard(codes),
+    )
+
+
+@router.callback_query(F.data.startswith("aset:"))
+async def on_analyze_set_pick(callback: CallbackQuery, state: FSMContext, **data: Any) -> None:
+    try:
+        await callback.answer()
+    except TelegramBadRequest:
+        pass
+    settings = _settings(data)
+    if not callback.from_user or callback.from_user.id not in settings.admin_ids:
+        return
+    set_code = (callback.data or "").split(":", 1)[-1].upper()
+    await state.update_data(aset_code=set_code)
+    models = (await state.get_data()).get("aset_models") or [
+        settings.routerai_reasoning_model
+    ]
+    if callback.message:
+        await callback.message.answer(
+            f"Сет <b>{set_code}</b>. Выберите reasoning-модель:",
+            reply_markup=reasoning_model_keyboard(models),
+        )
+
+
+@router.callback_query(F.data.startswith("rmodel:"))
+async def on_reasoning_model(callback: CallbackQuery, state: FSMContext, **data: Any) -> None:
+    try:
+        await callback.answer()
+    except TelegramBadRequest:
+        pass
+    settings = _settings(data)
+    if not callback.from_user or callback.from_user.id not in settings.admin_ids:
+        return
+    if not callback.message:
+        return
+    fsm = await state.get_data()
+    models = fsm.get("aset_models") or [settings.routerai_reasoning_model]
+    set_code = fsm.get("aset_code")
+    if not set_code:
+        await callback.message.answer("Сначала выберите сет (/analyze_set).")
+        return
+    try:
+        idx = int((callback.data or "").split(":")[-1])
+        model = models[idx]
+    except (ValueError, IndexError, TypeError):
+        await callback.message.answer("Некорректная модель.")
+        return
+
+    from app.catalog.standard_cards import StandardCatalogService
+    from app.intelligence import create_set_job, run_set_job
+
+    session_factory = _session_factory(data)
+    scryfall = _scryfall(data)
+    status = await callback.message.answer(
+        f"Запуск анализа сета <b>{set_code}</b> моделью <code>{model}</code>…"
+    )
+
+    async with session_factory() as session:
+        svc = StandardCatalogService(session, scryfall)
+        cards = await svc.cards_in_set(set_code)
+        # Prefer non-lands for intel budget; lands less critical for BYD synergy
+        cards = sorted(cards, key=lambda c: (c.is_land, c.name))
+        if not cards:
+            await status.edit_text(f"В сете {set_code} нет карт в каталоге.")
+            return
+        job = await create_set_job(
+            session,
+            set_code,
+            model=model,
+            created_by=callback.from_user.id,
+            cards=cards,
+        )
+
+        async def progress(j) -> None:
+            try:
+                await status.edit_text(
+                    f"Job #{j.id} {set_code}: {j.done_count}/{j.total} "
+                    f"(fail {j.failed_count}) · last {j.cursor_name}"
+                )
+            except TelegramBadRequest:
+                pass
+
+        job = await run_set_job(
+            session, settings, job.id, cards, progress_cb=progress
+        )
+    await status.edit_text(
+        f"Готово job #{job.id}: done {job.done_count}, failed {job.failed_count}, "
+        f"total {job.total}."
+    )
+
+
+@router.message(Command("analyze_card"))
+async def cmd_analyze_card(message: Message, state: FSMContext, **data: Any) -> None:
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) >= 2 and parts[1].strip():
+        await _run_analyze_card(message, data, parts[1].strip())
+        return
+    await state.set_state(AnalyzeCardStates.waiting_card)
+    await message.answer("Введите точное английское имя карты для AI-разбора в БД:")
+
+
+@router.message(AnalyzeCardStates.waiting_card, F.text)
+async def on_analyze_card_name(message: Message, state: FSMContext, **data: Any) -> None:
+    text = (message.text or "").strip()
+    if text.startswith("/"):
+        return
+    await state.clear()
+    await _run_analyze_card(message, data, text)
+
+
+async def _run_analyze_card(message: Message, data: dict[str, Any], name: str) -> None:
+    settings = _settings(data)
+    session_factory = _session_factory(data)
+    scryfall = _scryfall(data)
+
+    if message.from_user and message.from_user.id not in settings.admin_ids:
+        async with session_factory() as session:
+            from app.ai.routerai import check_and_increment_usage
+
+            ok = await check_and_increment_usage(
+                session, message.from_user.id, settings.ai_user_daily_limit
+            )
+            if not ok:
+                await message.answer("Дневной лимит AI исчерпан.")
+                return
+
+    status = await message.answer(f"Анализирую <b>{name}</b>…")
+    from app.catalog.standard_cards import StandardCatalogService
+    from app.intelligence import analyze_one_card
+
+    async with session_factory() as session:
+        svc = StandardCatalogService(session, scryfall)
+        if await svc.count() == 0:
+            await status.edit_text("Каталог пуст. Админ: /sync_cards.")
+            return
+        card = await svc.get_by_name(name)
+        if not card:
+            await status.edit_text(
+                f"Карта не найдена в Standard catalog: {name}. "
+                "Проверьте имя или /sync_cards."
+            )
+            return
+        try:
+            row = await analyze_one_card(session, settings, card)
+        except Exception as exc:  # noqa: BLE001
+            await status.edit_text(f"Ошибка: {exc}")
+            return
+    if not row:
+        await status.edit_text("AI не вернул анализ. Проверьте ROUTERAI_API_KEY / модель.")
+        return
+    await status.edit_text(
+        f"<b>{row.name}</b>\n"
+        f"Roles: {', '.join(row.roles or [])}\n"
+        f"Printed MV {row.printed_mv:.0f} → effective ≈ {row.effective_mv_typical:.1f}\n"
+        f"Needs: {', '.join(row.needs_tags or []) or '—'}\n"
+        f"Provides: {', '.join(row.provides_tags or []) or '—'}\n"
+        f"Modifiers: {', '.join(row.cost_modifiers or []) or '—'}\n"
+        f"{row.notes_ru or ''}"
+    )
+
+
+@router.message(Command("byd"))
+async def cmd_byd(message: Message, state: FSMContext, **data: Any) -> None:
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) >= 2 and parts[1].strip():
+        await _run_byd(message, state, data, parts[1].strip())
+        return
+    await state.set_state(BydStates.waiting_card)
+    await message.answer(
+        "<b>Build Your Deck</b>\n"
+        "Введите английское имя карты-якоря (должна быть в Standard catalog + card intelligence):"
+    )
+
+
+@router.message(BydStates.waiting_card, F.text)
+async def on_byd_card(message: Message, state: FSMContext, **data: Any) -> None:
+    text = (message.text or "").strip()
+    if text.startswith("/"):
+        return
+    await state.clear()
+    await _run_byd(message, state, data, text)
+
+
+async def _run_byd(
+    message: Message, state: FSMContext, data: dict[str, Any], name: str
+) -> None:
+    from app.byd import build_deck_around
+    from app.catalog.standard_cards import StandardCatalogService
+    from app.export.arena import format_arena_decklist
+    from app.intelligence import get_intelligence
+
+    session_factory = _session_factory(data)
+    scryfall = _scryfall(data)
+    status = await message.answer(f"Собираю колоду вокруг <b>{name}</b>…")
+
+    async with session_factory() as session:
+        svc = StandardCatalogService(session, scryfall)
+        if await svc.count() == 0:
+            await status.edit_text("Каталог пуст. Админ: /sync_cards.")
+            return
+        card = await svc.get_by_name(name)
+        if not card:
+            await status.edit_text(f"Нет в Standard catalog: {name}")
+            return
+        intel = await get_intelligence(session, card.oracle_id)
+        if not intel or intel.stale:
+            await status.edit_text(
+                f"Нет card intelligence для <b>{card.name}</b>.\n"
+                f"Сначала: /analyze_card {card.name} (или admin /analyze_set {card.set_code})."
+            )
+            return
+        try:
+            result = await build_deck_around(
+                session, scryfall, anchor_catalog=card, anchor_intel=intel
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.exception("byd_failed", error=str(exc))
+            await status.edit_text(f"BYD failed: {exc}")
+            return
+
+    await state.update_data(
+        last_deck=result.deck.to_serializable(),
+        last_adjusted_deck=result.deck.to_serializable(),
+    )
+    if message.from_user:
+        async with session_factory() as session:
+            await repo.save_deck(
+                session,
+                message.from_user.id,
+                raw_text="",
+                deck_json=result.deck.to_serializable(),
+                analysis_json=analyze_deck(result.deck).to_dict(),
+                format_name=result.deck.format_name.value,
+                archetype=result.deck.archetype.value,
+            )
+
+    lines = [f"<b>BYD · {result.anchor_name}</b>", ""]
+    lines.extend(f"• {r}" for r in result.rationale)
+    lines.append("")
+    lines.append("<b>Top picks</b>")
+    for n, q, sc in result.picks[:15]:
+        lines.append(f"• {q} {n} <i>(score {sc:.1f})</i>")
+    arena = format_arena_decklist(result.deck)
+    lines.append("")
+    lines.append("<b>Deck</b>")
+    lines.append(
+        "<pre>"
+        + arena.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        + "</pre>"
+    )
+    text = "\n".join(lines)
+    try:
+        await status.edit_text(text[:4000])
+    except TelegramBadRequest:
+        await message.answer(text[:4000])
+    if len(text) > 4000:
+        await message.answer(text[4000:8000])
+    await message.answer("Сохранено. Дальше: /simulate · /adjust · /export")
 
 
 async def _load_deck(

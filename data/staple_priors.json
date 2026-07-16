@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "disclaimer": "Soft priors for Standard staple lands when meta sample is thin. Roles guide scoring, not auto-include.",
+  "lands": [
+    {
+      "name": "Multiversal Passage",
+      "role": "rainbow_fix",
+      "weight": 8,
+      "min_colors": 3,
+      "archetypes": ["midrange", "control", "ramp"]
+    },
+    {
+      "name": "Starting Town",
+      "role": "tempo_dual",
+      "weight": 7,
+      "min_colors": 2,
+      "archetypes": ["aggro", "midrange", "control"]
+    },
+    {
+      "name": "Mistrise Village",
+      "role": "tempo_dual",
+      "weight": 6,
+      "min_colors": 2,
+      "archetypes": ["aggro", "midrange"]
+    },
+    {
+      "name": "Ba Sing Se",
+      "role": "utility_midrange",
+      "weight": 5,
+      "min_colors": 1,
+      "archetypes": ["midrange", "control", "ramp"],
+      "utility": true
+    },
+    {
+      "name": "Great Hall of the Biblioplex",
+      "role": "utility_control",
+      "weight": 5,
+      "min_colors": 1,
+      "archetypes": ["control", "midrange"],
+      "utility": true
+    }
+  ]
+}
