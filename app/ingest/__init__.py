@@ -9,6 +9,14 @@ from app.domain import ParsedDeck, ParsedLine
 LINE_RE = re.compile(
     r"^\s*(\d+)\s*[xX]?\s+(.+?)(?:\s+\(([A-Za-z0-9]+)\)\s*(\d+[a-zA-Z]?)?)?\s*$"
 )
+# "Lightning Bolt x4" / "Shock x4 (M21) 12"
+SUFFIX_QTY_RE = re.compile(
+    r"^\s*(.+?)\s+[xX]\s*(\d+)\s*(?:\(\s*([A-Za-z0-9]+)\s*\)\s*(\d+[a-zA-Z]?)?)?\s*$"
+)
+# "Lightning Bolt" / "Shock (M21) 12"
+BARE_NAME_RE = re.compile(
+    r"^\s*(.+?)(?:\s+\(([A-Za-z0-9]+)\)\s*(\d+[a-zA-Z]?)?)?\s*$"
+)
 SECTION_RE = re.compile(
     r"^(deck|main|mainboard|main\s+deck|sideboard|side\s+board|side|sb|"
     r"commander|companion)\s*:?\s*$",
@@ -18,6 +26,7 @@ ARENA_SKIP = re.compile(
     r"^(about|name|deck|mainboard|sideboard|side)\s*$",
     re.IGNORECASE,
 )
+_SET_SUFFIX_STRIP = re.compile(r"\s+\[[A-Za-z0-9]+\]\s*$")
 
 
 def _main_side_counts(parsed: ParsedDeck) -> tuple[int, int]:
@@ -37,6 +46,52 @@ def _annotate_board_sizes(parsed: ParsedDeck) -> None:
         )
     elif main == 60 and side != 15 and side > 0:
         parsed.notes.append(f"Main 60 + Sideboard {side} (ожидается 15 для Standard)")
+
+
+def _clean_name(name: str) -> str:
+    return _SET_SUFFIX_STRIP.sub("", name).strip()
+
+
+def _split_maybe_list(line: str) -> list[str]:
+    """Split comma lists like '4 Shock, 4 Bolt' but keep 'Ragavan, Nimble Pilferer'."""
+    if "," not in line:
+        return [line]
+    parts = [p.strip() for p in line.split(",") if p.strip()]
+    qty_prefixed = sum(1 for p in parts if re.match(r"^\d+\s", p))
+    if qty_prefixed >= 2:
+        return parts
+    if len(parts) >= 3:
+        return parts
+    return [line]
+
+
+def _parse_card_chunk(chunk: str) -> tuple[int, str, str | None, str | None] | None:
+    line = chunk.strip()
+    if not line or line.isdigit():
+        return None
+    match = LINE_RE.match(line)
+    if match:
+        return (
+            int(match.group(1)),
+            _clean_name(match.group(2)),
+            match.group(3),
+            match.group(4),
+        )
+    match = SUFFIX_QTY_RE.match(line)
+    if match:
+        return (
+            int(match.group(2)),
+            _clean_name(match.group(1)),
+            match.group(3),
+            match.group(4),
+        )
+    match = BARE_NAME_RE.match(line)
+    if match:
+        name = _clean_name(match.group(1))
+        if not re.search(r"[A-Za-z]", name):
+            return None
+        return (1, name, match.group(2), match.group(3))
+    return None
 
 
 def parse_decklist_text(text: str) -> ParsedDeck:
@@ -91,28 +146,29 @@ def parse_decklist_text(text: str) -> ParsedDeck:
             saw_deck_header = True
             continue
 
-        match = LINE_RE.match(line)
-        if not match:
+        chunks = _split_maybe_list(line)
+        parsed_any = False
+        for chunk in chunks:
+            item = _parse_card_chunk(chunk)
+            if not item:
+                continue
+            qty, name, set_code, collector = item
+            parsed.lines.append(
+                ParsedLine(
+                    quantity=qty,
+                    name=name,
+                    set_code=set_code,
+                    collector_number=collector,
+                    board=board,
+                )
+            )
+            parsed_any = True
+            if board == "main":
+                main_cards_seen += qty
+        if not parsed_any:
             if re.match(r"^[A-Za-z]", line) and not saw_deck_header:
                 parsed.errors.append(f"Unrecognized line: {line}")
             continue
-
-        qty = int(match.group(1))
-        name = match.group(2).strip()
-        name = re.sub(r"\s+\[[A-Za-z0-9]+\]\s*$", "", name).strip()
-        set_code = match.group(3)
-        collector = match.group(4)
-        parsed.lines.append(
-            ParsedLine(
-                quantity=qty,
-                name=name,
-                set_code=set_code,
-                collector_number=collector,
-                board=board,
-            )
-        )
-        if board == "main":
-            main_cards_seen += qty
 
     _annotate_board_sizes(parsed)
     return parsed

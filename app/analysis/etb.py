@@ -40,6 +40,10 @@ def classify_etb(oracle: str) -> EtbMode:
     if "pay 2 life" in text or "you may pay 2 life" in text:
         return "conditional"
 
+    # Starting Town / similar: tapped only after N other lands
+    if re.search(r"if you (?:have|control) \d+ or more(?: other)? lands", text):
+        return "conditional"
+
     return "always"
 
 

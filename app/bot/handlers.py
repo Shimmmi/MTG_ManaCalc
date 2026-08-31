@@ -4,7 +4,7 @@ import asyncio
 from typing import Any
 
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message, User
@@ -26,6 +26,7 @@ from app.bot.keyboards import (
     reasoning_model_keyboard,
     set_picker_keyboard,
     simulate_keyboard,
+    simulate_result_keyboard,
     sync_cards_keyboard,
 )
 from app.bot.states import AnalyzeStates, BydStates, AnalyzeCardStates
@@ -36,42 +37,71 @@ from app.domain import Archetype, Deck, FormatName
 from app.ingest import parse_decklist_text, parse_file_bytes
 from app.logging_setup import get_logger
 from app.scryfall import CardResolver, ScryfallClient
-from app.simulation import SimConfig, format_sim_message, run_simulation
+from app.simulation import SimConfig, SimResult, format_sim_message, run_simulation
 
 log = get_logger(__name__)
 router = Router(name="main")
 
-HELP_TEXT = """\
-<b>ManaCalc</b> — mana base + сборка колоды (Standard)
+def help_text(settings: Settings | None = None) -> str:
+    builder = bool(settings and settings.enable_manabase_builder)
+    scenario = (
+        "1. /analyze — загрузить колоду (текст, файл, список без количеств)\n"
+        "2. /simulate — OTP/OTD · 5k/10k · промахи curve / color / tapped\n"
+        "3. ИИ-разбор симуляции (если включён AI) — без подбора земель\n"
+        "4. /export — Arena"
+    )
+    extra_cmds = ""
+    if builder:
+        scenario += "\n5. /adjust · /lands · /byd — подбор манабазы (опционально)"
+        extra_cmds = (
+            "/adjust — хирургия манабазы\n"
+            "/lands — добрать земли к текущей колоде\n"
+            "/byd — build your deck вокруг карты (нужен card intel)\n"
+        )
+    important = (
+        "• После /analyze — детерминированный отчёт; ИИ интерпретирует симуляцию, "
+        "не собирает колоду и не предлагает замены земель\n"
+        "• Meta — magic.gg Standard ranked (+ paper tops); Spicerack shut down"
+    )
+    if builder:
+        important = (
+            "• После /analyze AI не предлагается (ротация); AI маны — в /adjust\n"
+            "• Card intel + /byd опираются на каталог legal:standard\n"
+            "• Meta — magic.gg Standard ranked (+ paper tops); Spicerack shut down"
+        )
+    return f"""\
+<b>ManaCalc</b> — симуляция маны и ИИ-анализ (Standard)
 
-<b>Сценарий:</b>
-1. /analyze — колода (или сет для админа)
-2. /simulate — стабильность маны
-3. /adjust — правки земель
-4. /byd — собрать колоду вокруг карты
-5. /export — Arena
+<b>Сценарий</b>
+{scenario}
 
 <b>Команды</b>
-/analyze — выбор: колода или сет (сет — админ)
-/simulate — land drop / cast on curve
-/adjust — хирургия манабазы
-/byd — build your deck вокруг карты
-/lands — добрать земли
-/export — Arena
-/advice — локальные tips (без свободного AI)
-/analyze_card — AI-разбор одной карты → БД
-/help · /privacy · /delete_my_data
+/start — приветствие и это меню
+/help — справка
+/analyze — загрузка колоды (сет — админ)
+/simulate — симуляция OTP/OTD, 5000 или 10000 игр
+{extra_cmds}/export — экспорт в MTG Arena
+/advice — локальные tips
+/analyze_card Name — AI-разбор одной карты → БД (reasoning-модель)
+/privacy — политика данных
+/delete_my_data — удалить сохранённую колоду/профиль
 
 <b>Админ</b>
 Порядок sync: /sync_lands → /sync_cards → /sync_meta
-/analyze → Сет или /analyze_set — нужен /sync_cards; модели: ROUTERAI_REASONING_MODELS в .env
-/export_intel_md [SET] — выгрузить уже готовый card intel в docs/ (без AI)
+/sync_lands — каталог земель Standard
+/sync_cards — каталог legal:standard
+/sync_meta — meta-ставки (magic.gg)
+/analyze_set — high-reasoning анализ карт по сету (пикер + модель)
+/cancel_analyze_set [SET|#id] — остановить running/pending job (после текущей карты)
+/export_intel_md [SET] — выгрузить card intel из БД в docs/ (без AI)
+Модели: ROUTERAI_REASONING_MODELS в .env
 
 <b>Важно</b>
-• После /analyze AI не предлагается (ротация)
-• Card intel + /byd опираются на каталог legal:standard
-• Meta — magic.gg Standard ranked (+ paper tops); Spicerack shut down
+{important}
 """
+
+
+HELP_TEXT = help_text()
 
 PRIVACY_TEXT = """\
 <b>Конфиденциальность</b>
@@ -91,6 +121,17 @@ def _settings(data: dict[str, Any]) -> Settings:
     return data["settings"]
 
 
+def _builder_enabled(data: dict[str, Any]) -> bool:
+    return bool(_settings(data).enable_manabase_builder)
+
+
+def _builder_disabled_message() -> str:
+    return (
+        "Подбор манабазы и генерация колод отключены. "
+        "Загрузите список через /analyze и запустите /simulate."
+    )
+
+
 def _scryfall(data: dict[str, Any]) -> ScryfallClient:
     return data["scryfall"]
 
@@ -106,14 +147,17 @@ async def cmd_start(message: Message, **data: Any) -> None:
         async with session_factory() as session:
             await repo.upsert_user(session, message.from_user.id)
     await message.answer(
-        "Добро пожаловать в <b>ManaCalc</b>.\n\n" + HELP_TEXT,
-        reply_markup=main_menu(),
+        "Добро пожаловать в <b>ManaCalc</b>.\n\n" + help_text(_settings(data)),
+        reply_markup=main_menu(_builder_enabled(data)),
     )
 
 
 @router.message(Command("help"))
-async def cmd_help(message: Message) -> None:
-    await message.answer(HELP_TEXT, reply_markup=main_menu())
+async def cmd_help(message: Message, **data: Any) -> None:
+    await message.answer(
+        help_text(_settings(data)),
+        reply_markup=main_menu(_builder_enabled(data)),
+    )
 
 
 @router.message(Command("privacy"))
@@ -153,8 +197,10 @@ async def on_analyze_mode(callback: CallbackQuery, state: FSMContext, **data: An
     if action == "deck":
         await state.set_state(AnalyzeStates.waiting_deck)
         await callback.message.answer(
-            "Send your decklist as text or a file (.txt, .docx, .pdf, .rtf).\n"
-            "Format is locked to <b>Standard</b>."
+            "Пришлите деклист текстом или файлом (.txt, .docx, .pdf, .rtf).\n"
+            "Форматы: Arena/MTGO, <code>4 Lightning Bolt</code>, "
+            "<code>Lightning Bolt x4</code> или просто имена по строкам.\n"
+            "Формат заблокирован на <b>Standard</b>."
         )
         return
     if action == "set":
@@ -212,7 +258,12 @@ async def _process_parsed(
         await message.answer("Could not parse decklist:\n" + "\n".join(parsed.errors[:5]))
         return
     if not parsed.lines:
-        await message.answer("No cards found. Send lines like:\n<code>4 Lightning Bolt</code>")
+        await message.answer(
+            "Карты не найдены. Примеры:\n"
+            "<code>4 Lightning Bolt</code>\n"
+            "<code>Lightning Bolt</code>\n"
+            "<code>Shock x4</code>"
+        )
         return
 
     await message.answer(f"Resolving {len(parsed.lines)} lines via Scryfall…")
@@ -247,7 +298,9 @@ async def _process_parsed(
         last_deck=deck.to_serializable(),
         last_analysis=report.to_dict(),
     )
-    analysis_text = format_analysis_message(deck, report)
+    analysis_text = format_analysis_message(
+        deck, report, include_builder_commands=_builder_enabled(data)
+    )
     # Enrich with effective MV + composition from card intelligence
     try:
         from app.analysis.composition import analyze_composition, format_composition_message
@@ -302,11 +355,17 @@ async def _process_parsed(
         analysis_text,
         reply_markup=archetype_keyboard(),
     )
-    await message.answer(
-        "Дальше: /simulate · /adjust · /byd · /export\n"
-        "<i>AI-советы после загрузки отключены (модели устаревают по ротации). "
-        "Используйте /adjust или /byd на базе каталога Standard.</i>"
-    )
+    if _builder_enabled(data):
+        await message.answer(
+            "Дальше: /simulate · /adjust · /byd · /export\n"
+            "<i>AI-советы после загрузки отключены (модели устаревают по ротации). "
+            "Используйте /adjust или /byd на базе каталога Standard.</i>"
+        )
+    else:
+        await message.answer(
+            "Дальше: /simulate (OTP/OTD · 5k/10k). "
+            "ИИ разберёт результаты симуляции, без подбора земель."
+        )
 
 
 @router.callback_query(F.data.startswith("arch:"))
@@ -416,17 +475,83 @@ async def on_sim(callback: CallbackQuery, state: FSMContext, **data: Any) -> Non
 
         await state.update_data(last_sim=result.to_dict())
         text = format_sim_message(result)
+        ai_on = bool(settings.enable_ai_advice and settings.effective_ai_api_key)
+        kb = simulate_result_keyboard(ai_enabled=ai_on)
         try:
-            await status.edit_text(text)
+            if kb:
+                await status.edit_text(text, reply_markup=kb)
+            else:
+                await status.edit_text(text)
         except TelegramBadRequest:
-            await callback.message.answer(text)
+            await callback.message.answer(text, reply_markup=kb)
     except Exception as exc:  # noqa: BLE001
         log.exception("simulate_failed", error=str(exc))
         await callback.message.answer(f"Симуляция не удалась: {exc}")
 
 
+@router.callback_query(F.data == "simai:go")
+async def on_sim_ai(callback: CallbackQuery, state: FSMContext, **data: Any) -> None:
+    try:
+        await callback.answer()
+    except TelegramBadRequest:
+        pass
+    if not callback.message:
+        return
+    settings = _settings(data)
+    if not settings.enable_ai_advice or not settings.effective_ai_api_key:
+        await callback.message.answer("ИИ-разбор выключен (ENABLE_AI_ADVICE / нет ключа).")
+        return
+    fsm = await state.get_data()
+    sim_data = fsm.get("last_sim")
+    if not sim_data:
+        await callback.message.answer("Сначала выполните /simulate.")
+        return
+    deck = await _load_deck_from_callback(callback, state, data)
+    if not deck:
+        await callback.message.answer("Сначала выполните /analyze.")
+        return
+    if callback.from_user:
+        session_factory = _session_factory(data)
+        async with session_factory() as session:
+            allowed = await _check_ai_usage(session, callback.from_user.id, settings)
+            if not allowed:
+                await callback.message.answer("Дневной лимит ИИ исчерпан.")
+                return
+    from app.ai.routerai import narrate_sim
+
+    analysis = fsm.get("last_analysis") or {}
+    status = await callback.message.answer("ИИ разбирает симуляцию…")
+    try:
+        text = await narrate_sim(
+            settings,
+            sim=sim_data,
+            analysis=analysis,
+            land_plugins=sim_data.get("land_plugins") or [],
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.exception("narrate_sim_failed", error=str(exc))
+        await status.edit_text(f"ИИ-разбор не удался: {exc}")
+        return
+    if not text:
+        await status.edit_text("ИИ не вернул разбор.")
+        return
+    try:
+        await status.edit_text(text[:4000])
+    except TelegramBadRequest:
+        await callback.message.answer(text[:4000])
+
+
+async def _check_ai_usage(session, telegram_id: int, settings: Settings) -> bool:
+    from app.ai.routerai import check_and_increment_usage
+
+    return await check_and_increment_usage(session, telegram_id, settings.ai_user_daily_limit)
+
+
 @router.message(Command("lands"))
 async def cmd_lands(message: Message, state: FSMContext, **data: Any) -> None:
+    if not _builder_enabled(data):
+        await message.answer(_builder_disabled_message())
+        return
     deck = await _load_deck(message, state, data)
     if not deck:
         await message.answer("Сначала выполните /analyze.")
@@ -464,6 +589,9 @@ async def cmd_lands(message: Message, state: FSMContext, **data: Any) -> None:
 
 @router.message(Command("adjust"))
 async def cmd_adjust(message: Message, state: FSMContext, **data: Any) -> None:
+    if not _builder_enabled(data):
+        await message.answer(_builder_disabled_message())
+        return
     settings = _settings(data)
     deck = await _load_deck(message, state, data)
     if not deck:
@@ -877,18 +1005,7 @@ async def cmd_advice(message: Message, state: FSMContext, **data: Any) -> None:
         from app.simulation import SimResult
 
         d = fsm["last_sim"]
-        sim = SimResult(
-            runs=d["runs"],
-            on_the_play=d["on_the_play"],
-            land_drop_rate={int(k): v for k, v in d["land_drop_rate"].items()},
-            avg_lands_in_hand_opener=d["avg_lands_in_hand_opener"],
-            keep_rate_by_size={int(k): v for k, v in d["keep_rate_by_size"].items()},
-            cast_on_curve=d["cast_on_curve"],
-            miss_land_drop_by_turn={int(k): v for k, v in d["miss_land_drop_by_turn"].items()},
-            recommended_note=d["recommended_note"],
-            karsten_lands=d.get("karsten_lands"),
-            current_lands=d.get("current_lands", 0),
-        )
+        sim = SimResult.from_dict(d)
     # Local-only by default (no free-form AI inventing rotated cards)
     text = await build_advice(settings, deck, report, sim, allow_ai=False)
     await message.answer(text)
@@ -1236,17 +1353,76 @@ async def on_reasoning_model(callback: CallbackQuery, state: FSMContext, **data:
                 f"Job #{j.id} {set_code}: {j.done_count}/{j.total} "
                 f"(fail {j.failed_count}){skip_bit} · last {j.cursor_name}"
             )
-        except TelegramBadRequest:
+        except (TelegramBadRequest, TelegramNetworkError):
+            pass
+        except Exception:  # noqa: BLE001 — UX must never abort analyze_set
             pass
 
     job = await run_set_job(
         session_factory, settings, job_id, refs, progress_cb=progress
     )
     skipped = int(getattr(job, "skipped_existing", 0) or 0)
-    await status.edit_text(
-        f"Готово job #{job.id}: done {job.done_count}, failed {job.failed_count}, "
-        f"skipped_existing {skipped}, total {job_total}."
-    )
+    try:
+        if job.status == "cancelled":
+            await status.edit_text(
+                f"Остановлено job #{job.id} {set_code}: done {job.done_count}, "
+                f"failed {job.failed_count}, skipped_existing {skipped}, total {job_total}."
+            )
+        elif job.status == "failed":
+            err = (job.error or "RouterAI billing/auth").strip()
+            await status.edit_text(
+                f"Ошибка job #{job.id} {set_code}: {err}\n"
+                f"done {job.done_count}, failed {job.failed_count}, "
+                f"skipped_existing {skipped}, total {job_total}. "
+                f"Пополните баланс RouterAI и повторите /analyze_set."
+            )
+        else:
+            await status.edit_text(
+                f"Готово job #{job.id}: done {job.done_count}, failed {job.failed_count}, "
+                f"skipped_existing {skipped}, total {job_total}."
+            )
+    except (TelegramBadRequest, TelegramNetworkError):
+        pass
+
+
+@router.message(Command("cancel_analyze_set"))
+async def cmd_cancel_analyze_set(message: Message, **data: Any) -> None:
+    settings = _settings(data)
+    if not message.from_user or message.from_user.id not in settings.admin_ids:
+        await message.answer("Admin only.")
+        return
+    from app.intelligence import cancel_set_jobs
+
+    parts = (message.text or "").split()
+    arg = parts[1].strip() if len(parts) >= 2 else ""
+    job_id: int | None = None
+    set_code: str | None = None
+    if arg.startswith("#") and arg[1:].isdigit():
+        job_id = int(arg[1:])
+    elif arg.isdigit():
+        job_id = int(arg)
+    elif arg:
+        set_code = arg.upper()
+
+    session_factory = _session_factory(data)
+    async with session_factory() as session:
+        jobs = await cancel_set_jobs(session, set_code=set_code, job_id=job_id)
+    if not jobs:
+        scope = (
+            f"#{job_id}"
+            if job_id is not None
+            else (set_code or "все pending/running")
+        )
+        await message.answer(f"Нет активных analyze_set job ({scope}).")
+        return
+    lines = ["Остановка analyze_set — job помечен cancelled (выйдет после текущей карты):"]
+    for j in jobs[:10]:
+        lines.append(
+            f"• #{j.id} {j.set_code} · {j.done_count}/{j.total} · {j.model}"
+        )
+    if len(jobs) > 10:
+        lines.append(f"…ещё {len(jobs) - 10}")
+    await message.answer("\n".join(lines))
 
 
 @router.message(Command("analyze_card"))
@@ -1326,6 +1502,9 @@ async def _run_analyze_card(message: Message, data: dict[str, Any], name: str) -
 
 @router.message(Command("byd"))
 async def cmd_byd(message: Message, state: FSMContext, **data: Any) -> None:
+    if not _builder_enabled(data):
+        await message.answer(_builder_disabled_message())
+        return
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) >= 2 and parts[1].strip():
         await _run_byd(message, state, data, parts[1].strip())
@@ -1382,6 +1561,18 @@ async def _run_byd(
             log.exception("byd_failed", error=str(exc))
             await status.edit_text(f"BYD failed: {exc}")
             return
+
+    if result.failed:
+        lines = [f"<b>BYD · {result.anchor_name}</b> — не собрано", ""]
+        if result.error:
+            lines.append(result.error)
+        lines.append("")
+        lines.extend(f"• {r}" for r in result.rationale[:8])
+        try:
+            await status.edit_text("\n".join(lines)[:4000])
+        except TelegramBadRequest:
+            await message.answer("\n".join(lines)[:4000])
+        return
 
     await state.update_data(
         last_deck=result.deck.to_serializable(),

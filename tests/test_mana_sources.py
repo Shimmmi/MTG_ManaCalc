@@ -95,6 +95,13 @@ def test_classify_etb_modes():
         == "conditional"
     )
     assert classify_etb("{T}: Add {W}.\n{T}: Add {U}. Activate only if…") == "never"
+    assert (
+        classify_etb(
+            "This land enters tapped if you have 3 or more other lands.\n"
+            "{T}: Add {C}."
+        )
+        == "conditional"
+    )
 
 
 def test_conditional_lands_not_counted_as_taplands():

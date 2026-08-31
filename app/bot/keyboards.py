@@ -34,6 +34,16 @@ def simulate_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+def simulate_result_keyboard(*, ai_enabled: bool = False) -> InlineKeyboardMarkup | None:
+    if not ai_enabled:
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="ИИ-разбор симуляции", callback_data="simai:go")]
+        ]
+    )
+
+
 def adjust_keyboard(*, ai_enabled: bool = False) -> InlineKeyboardMarkup:
     rows = [
         [
@@ -81,15 +91,14 @@ def model_picker_keyboard(models: list[str]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def main_menu() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="/analyze"), KeyboardButton(text="/simulate")],
-            [KeyboardButton(text="/adjust"), KeyboardButton(text="/byd")],
-            [KeyboardButton(text="/export"), KeyboardButton(text="/help")],
-        ],
-        resize_keyboard=True,
-    )
+def main_menu(manabase_builder: bool = False) -> ReplyKeyboardMarkup:
+    rows = [
+        [KeyboardButton(text="/analyze"), KeyboardButton(text="/simulate")],
+    ]
+    if manabase_builder:
+        rows.append([KeyboardButton(text="/adjust"), KeyboardButton(text="/byd")])
+    rows.append([KeyboardButton(text="/export"), KeyboardButton(text="/help")])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
 def sync_cards_keyboard() -> InlineKeyboardMarkup:

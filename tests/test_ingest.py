@@ -3,6 +3,32 @@ from app.domain import Card, Deck, DeckEntry, FormatName, ManaCost
 from app.ingest import parse_decklist_text
 
 
+def test_parse_bare_names_qty_one():
+    parsed = parse_decklist_text("Lightning Bolt\nCounterspell\nIsland\n")
+    assert [(l.quantity, l.name) for l in parsed.lines] == [
+        (1, "Lightning Bolt"),
+        (1, "Counterspell"),
+        (1, "Island"),
+    ]
+
+
+def test_parse_suffix_qty():
+    parsed = parse_decklist_text("Shock x4\nMountain x20\n")
+    assert parsed.lines[0].quantity == 4
+    assert parsed.lines[0].name == "Shock"
+    assert parsed.lines[1].quantity == 20
+
+
+def test_parse_comma_qty_list_keeps_legendary():
+    parsed = parse_decklist_text("Ragavan, Nimble Pilferer\n4 Shock, 4 Bolt\n")
+    names = [l.name for l in parsed.lines]
+    assert "Ragavan, Nimble Pilferer" in names
+    assert "Shock" in names
+    assert "Bolt" in names
+    shock = next(l for l in parsed.lines if l.name == "Shock")
+    assert shock.quantity == 4
+
+
 def test_parse_simple_list():
     text = """
 4 Lightning Bolt

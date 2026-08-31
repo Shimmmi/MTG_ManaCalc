@@ -1,18 +1,17 @@
 # ManaCalc
 
-Telegram bot for Magic: The Gathering mana base analysis (Standard format).
+Telegram bot for Magic: The Gathering mana **simulation** and AI analysis of results (Standard).
 
 ## Features
 
-- Decklist ingest (text, Arena/MTGO, txt/docx/pdf/rtf)
-- Card resolution via Scryfall
-- Mana curve, pip analysis, mana-source density
-- Surgical mana-base adjust (`/adjust`) + optional full rewrite
-- Card intelligence DB (high-reasoning per set) + `/byd` deck builder
-- Meta land rates via magic.gg Standard decklists + curated staple priors
-- Monte Carlo land-drop / castability simulation
+- Decklist ingest (text, Arena/MTGO, qty-optional lists, txt/docx/pdf/rtf)
+- Card resolution via Scryfall (fuzzy)
+- Mana curve, pips, Karsten land-count diagnostic
+- Monte Carlo goldfish OTP/OTD (5k/10k): 1 land = 1 mana; curve / color / tapped misses
+- Special-land plugins (Starting Town, Multiversal Passage, Verge, shocks, fast/check)
+- Optional RouterAI narration of **simulation stats** (no land swaps)
 - MTG Arena export (`/export`)
-- Optional RouterAI narration (whitelist-validated; not after raw upload)
+- Optional manabase builder (`ENABLE_MANABASE_BUILDER=true`: `/adjust`, `/lands`, `/byd`)
 
 ## Quick start
 
@@ -44,10 +43,7 @@ docker compose up --build
 |---------|-------------|
 | `/start` | Welcome & help |
 | `/analyze` | Upload or paste a decklist |
-| `/simulate` | Run mana simulation on last analyzed deck |
-| `/adjust` | Surgical mana-base correction (+ rewrite / AI) |
-| `/byd` | Build deck around a card (needs card intelligence) |
-| `/lands` | Fill missing lands / quick plan |
+| `/simulate` | OTP/OTD · 5k/10k · curve/color/tapped |
 | `/export` | Export MTG Arena decklist |
 | `/advice` | Local tips only (no free-form AI) |
 | `/analyze_card` | High-reasoning single-card analysis → DB |

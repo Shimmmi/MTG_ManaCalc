@@ -2,23 +2,22 @@
 
 Telegram-бот: [**@Mtg_manacalc_bot**](https://t.me/Mtg_manacalc_bot)
 
-Помогает оценить **mana base**, скорректировать земли и **собрать колоду вокруг карты** (Standard):
+Основная функция — **симуляция маны** (OTP/OTD, 5k/10k) и **ИИ-разбор результатов**. Бот не подбирает манабазу и не собирает колоду (команды `/adjust`, `/lands`, `/byd` скрыты, пока `ENABLE_MANABASE_BUILDER=false`).
 
-- кривая, pips, density источников, effective MV из card intelligence;
-- симуляция land drop / castability;
-- `/adjust` — хирургия манабазы;
-- `/byd` — build your deck на базе AI-анализов карт в БД;
-- `/export` — MTG Arena.
+- загрузка списка карт (Arena/MTGO, `4 Name`, `Name x4`, имена по строкам);
+- распознавание карт через Scryfall (fuzzy), кривая, pips, формула Карстена по числу земель;
+- симуляция goldfish: 1 земля = 1 мана выбранного цвета; utility-земли (Starting Town, Multiversal Passage, Verge, шоки, fast/check) с отдельными правилами;
+- статистика промахов **curve / color / tapped**;
+- ИИ интерпретирует симуляцию, **не предлагает замены земель**.
 
 ---
 
 ## Быстрый старт
 
-1. `/analyze` — деклист текстом или файлом (**без свободного AI** после загрузки).
-2. `/simulate` — OTP/OTD.
-3. `/adjust` — правки земель → **Применить**.
-4. Или `/byd Card Name` — собрать колоду вокруг карты.
-5. `/export` — в Arena.
+1. `/analyze` — деклист текстом или файлом (можно без количеств, по одному имени на строку).
+2. `/simulate` — OTP или OTD, 5000 или 10000 игр.
+3. Кнопка **ИИ-разбор симуляции** (если включён `ENABLE_AI_ADVICE`).
+4. `/export` — Arena.
 
 ---
 
@@ -27,14 +26,13 @@ Telegram-бот: [**@Mtg_manacalc_bot**](https://t.me/Mtg_manacalc_bot)
 | Команда | Что делает |
 |---------|------------|
 | `/analyze` | Загрузить деклист |
-| `/simulate` | Симуляция |
-| `/adjust` | Хирургия манабазы (+ rewrite / AI whitelist) |
-| `/byd` | Собрать колоду вокруг карты (нужен card intel) |
-| `/lands` | Добрать земли |
+| `/simulate` | Симуляция OTP/OTD · 5k/10k · curve/color/tapped |
 | `/export` | Arena |
-| `/advice` | **Только локальные** tips (без AI-памяти о Standard) |
+| `/advice` | **Только локальные** tips |
 | `/analyze_card Name` | High-reasoning разбор одной карты → БД |
 | `/help` / `/privacy` / `/delete_my_data` | Справка / данные |
+
+Если `ENABLE_MANABASE_BUILDER=true` (не по умолчанию): `/adjust`, `/lands`, `/byd`.
 
 **Админ** (`ADMIN_IDS`):
 
@@ -44,6 +42,7 @@ Telegram-бот: [**@Mtg_manacalc_bot**](https://t.me/Mtg_manacalc_bot)
 | `/sync_cards` | Каталог всех `legal:standard` карт → `/analyze_set`, `/byd` |
 | `/sync_meta` | Meta-ставки земель (magic.gg Standard ranked + paper tops) |
 | `/analyze_set` | High-reasoning анализ карт **по сету** (бюджет) |
+| `/cancel_analyze_set [SET\|#id]` | Остановить pending/running job (после текущей карты) |
 | `/export_intel_md [SET]` | Выгрузить уже готовый card intel из БД в `docs/card_intelligence/` (без AI) |
 
 ### Порядок sync (свежая БД / после ротации)
@@ -82,8 +81,16 @@ ROUTERAI_REASONING_MODELS=openai/o3,openai/gpt-4o,deepseek/deepseek-r1
 
 ## Почему нет AI сразу после `/analyze`
 
-Модели «запоминают» старый Standard и предлагают rotated карты (например Shivan Reef).  
-После загрузки — только детерминированный отчёт. AI для маны — в `/adjust` **из whitelist** легальных земель. AI для карт — в `/analyze_card` / `/analyze_set` с записью в БД.
+Модели «запоминают» старый Standard и предлагают rotated карты.  
+После загрузки — только детерминированный отчёт. ИИ смотрит на **цифры симуляции** и не предлагает конкретные земли. Разбор карт — `/analyze_card` / `/analyze_set` с записью в БД.
+
+### Промахи on-curve
+
+Попытка = заклинание в руке на ходу своего CMC. Корзины взаимоисключающие:
+
+1. **curve** — на столе меньше земель, чем CMC;
+2. **color** — земель ≥ CMC, но даже все развёрнутые не платят цвет;
+3. **tapped** — цвет есть, но часть земель вошла повёрнутой.
 
 ---
 
@@ -118,7 +125,7 @@ AI не опирается на память о Standard — только `candi
 ## FAQ
 
 **AI предложил Shivan Reef**  
-После обновления свободный AI после `/analyze` отключён. Используйте `/adjust`.
+Свободный AI после `/analyze` отключён. ИИ-разбор симуляции не должен предлагать замены земель.
 
 **`/byd` пишет «нет intelligence»**  
 `/analyze_card Name` или админ `/analyze_set SET`.

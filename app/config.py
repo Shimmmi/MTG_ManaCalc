@@ -46,6 +46,7 @@ class Settings(BaseSettings):
     sim_max_runs: int = Field(default=20000, alias="SIM_MAX_RUNS")
     sim_max_concurrent: int = Field(default=2, alias="SIM_MAX_CONCURRENT")
 
+    enable_manabase_builder: bool = Field(default=False, alias="ENABLE_MANABASE_BUILDER")
     enable_ai_advice: bool = Field(default=False, alias="ENABLE_AI_ADVICE")
     openai_api_key: str = Field(default="", alias="OPENAI_API_KEY")
     openai_model: str = Field(default="gpt-4o-mini", alias="OPENAI_MODEL")

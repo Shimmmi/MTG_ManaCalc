@@ -46,6 +46,7 @@ class AnalysisReport:
     unresolved: list[str] = field(default_factory=list)
     gaps: list[str] = field(default_factory=list)
     board_notes: list[str] = field(default_factory=list)
+    resolved_aliases: list[tuple[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -71,6 +72,7 @@ class AnalysisReport:
             "unresolved": self.unresolved,
             "gaps": self.gaps,
             "board_notes": self.board_notes,
+            "resolved_aliases": [list(p) for p in self.resolved_aliases],
         }
 
 
@@ -300,7 +302,12 @@ def analyze_deck(deck: Deck) -> AnalysisReport:
     )
 
 
-def format_analysis_message(deck: Deck, report: AnalysisReport) -> str:
+def format_analysis_message(
+    deck: Deck,
+    report: AnalysisReport,
+    *,
+    include_builder_commands: bool = False,
+) -> str:
     curve_parts = [f"{k}:{v}" for k, v in report.mana_curve.items()]
     pips = ", ".join(f"{c}={n}" for c, n in report.pips_total.items()) or "none"
     share = ", ".join(f"{c} {p}%" for c, p in report.color_pip_share.items()) or "—"
@@ -330,6 +337,21 @@ def format_analysis_message(deck: Deck, report: AnalysisReport) -> str:
     from app.analysis.mana_sources import analyze_mana_sources, format_mana_sources_brief
 
     lines.append(format_mana_sources_brief(analyze_mana_sources(deck)))
+    try:
+        from app.simulation.lands import describe_land_plugins
+
+        plugins = describe_land_plugins(deck)
+        if plugins:
+            lines.append("")
+            lines.append("<b>Special lands in sim</b>")
+            lines.extend(f"• {p}" for p in plugins[:10])
+    except Exception:  # noqa: BLE001
+        pass
+    if report.resolved_aliases:
+        lines.append("")
+        lines.append("<b>Понял как</b> (fuzzy Scryfall)")
+        for orig, actual in report.resolved_aliases[:8]:
+            lines.append(f"• {orig} → {actual}")
     if report.gaps:
         lines.append("")
         lines.append("<b>Gaps</b>")
@@ -342,7 +364,10 @@ def format_analysis_message(deck: Deck, report: AnalysisReport) -> str:
         lines.append("")
         lines.append("<b>Unresolved</b>: " + ", ".join(report.unresolved[:15]))
     lines.append("")
-    lines.append("Next: /simulate · /adjust · /byd · /export")
+    if include_builder_commands:
+        lines.append("Next: /simulate · /adjust · /byd · /export")
+    else:
+        lines.append("Next: /simulate · /export")
     return "\n".join(lines)
 
 
@@ -359,6 +384,12 @@ async def resolve_and_analyze(
     if parsed.errors:
         deck.unresolved.extend(parsed.errors)
     report = analyze_deck(deck)
+    aliases: list[tuple[str, str]] = []
+    for orig, card in resolved.items():
+        actual = card.name.split("//")[0].strip()
+        if normalize_name(orig) not in {normalize_name(card.name), normalize_name(actual)}:
+            aliases.append((orig, card.name))
+    report.resolved_aliases = aliases
     # Prefer parser notes if analyze didn't already add the same confirmation
     for note in parsed.notes:
         if note not in report.board_notes and note not in report.legality_warnings:
